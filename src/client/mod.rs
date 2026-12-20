@@ -1,0 +1,386 @@
+//! Querying servers and combining their answers.
+
+use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::net::lookup_host;
+use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep, sleep_until};
+
+use crate::error::Error;
+#[cfg(feature = "nts")]
+use crate::nts::{NtsConfig, Session, Sessions, Verdict};
+use crate::packet::Header;
+use crate::random;
+use crate::sample::{Sample, Selection, filter};
+use crate::select::{Measurement, combine};
+use crate::servers::{self, POOL_SOURCES, Server, ServerKind};
+use transport::exchange;
+
+#[cfg(target_os = "linux")]
+mod kernel;
+mod transport;
+
+/// Configuration for [`Client`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    /// How long each request waits for its response.
+    pub timeout: Duration,
+    /// Exchanges per server and query. The one with the lowest delay is kept, as it
+    /// suffered the least queuing (RFC 5905 §10); more samples, better accuracy.
+    pub samples: u8,
+    /// The spacing of a server's exchanges. RFC 5905 §13 bursts at two seconds; many
+    /// servers rate-limit anything faster.
+    pub interval: Duration,
+    /// How many servers must survive selection for [`Client::measure`] to succeed.
+    /// Three can outvote one liar.
+    pub min_servers: usize,
+    /// The largest root distance a server may have to take part in selection
+    /// (RFC 5905 `MAXDIST`, 1 s): a wider error bound agrees with anything.
+    pub max_distance: Duration,
+    /// Added to a server's root distance per stratum above the lowest when choosing the
+    /// reference the others are averaged around (chrony's `stratumweight`, 1 ms).
+    pub stratum_weight: Duration,
+    /// NTS settings.
+    #[cfg(feature = "nts")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "nts")))]
+    pub nts: NtsConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(1),
+            samples: 4,
+            interval: Duration::from_secs(2),
+            min_servers: 3,
+            max_distance: Duration::from_secs(1),
+            stratum_weight: Duration::from_millis(1),
+            #[cfg(feature = "nts")]
+            nts: NtsConfig::default(),
+        }
+    }
+}
+
+/// An NTP and NTS client.
+///
+/// Cheap to clone: clones share NTS sessions, so repeated queries skip the key exchange.
+#[derive(Debug, Clone)]
+pub struct Client {
+    inner: Arc<Inner>,
+}
+
+#[derive(Debug)]
+struct Inner {
+    config: Config,
+    /// Holds kernel timestamping on (Linux).
+    #[cfg(target_os = "linux")]
+    _timestamping: Option<std::net::UdpSocket>,
+    #[cfg(feature = "nts")]
+    sessions: Sessions,
+}
+
+/// How one server is reached.
+enum Link {
+    Plain(SocketAddr),
+    #[cfg(feature = "nts")]
+    Nts(Box<Session>),
+}
+
+impl Client {
+    /// Creates a client.
+    #[must_use]
+    pub fn new(config: Config) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                config,
+                #[cfg(target_os = "linux")]
+                _timestamping: kernel::keep_enabled(),
+                #[cfg(feature = "nts")]
+                sessions: Sessions::default(),
+            }),
+        }
+    }
+
+    /// Measures the time with the built-in servers: [`servers::nts`] with the `nts`
+    /// feature, otherwise [`servers::ntp`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::measure`].
+    pub async fn measure_well_known(&self) -> Result<Measurement, Error> {
+        #[cfg(feature = "nts")]
+        let servers = servers::nts();
+        #[cfg(not(feature = "nts"))]
+        let servers = servers::ntp();
+        self.measure(&servers).await
+    }
+
+    /// Queries `servers` concurrently and combines their answers.
+    ///
+    /// Falsetickers are discarded by the intersection algorithm (RFC 5905 §11.2.1); the
+    /// survivors within three times the closest one's root distance are averaged by
+    /// inverse root distance. A [pool](Server::pool) stands for
+    /// each address it resolves to, so pools and zones combine. Each address counts
+    /// once, however many names lead to it. Each server's burst starts at a different
+    /// point within [`Config::interval`], so responses do not contend for the receiving
+    /// thread.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use ntp_rs::{Client, Config};
+    ///
+    /// # async fn run() -> Result<(), ntp_rs::Error> {
+    /// let time = Client::new(Config::default()).measure_well_known().await?;
+    /// println!("offset {} ± {:?}", time.offset, time.root_distance);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::TooFewServers`] if fewer than [`Config::min_servers`] answered or
+    ///   survived selection.
+    /// - [`Error::NoMajority`] if no majority of the servers agree.
+    pub async fn measure(&self, servers: &[Server]) -> Result<Measurement, Error> {
+        let bursts = self.gather(sources(servers).await).await;
+        let samples = bursts.iter().flatten().filter_map(|burst| filter(burst));
+        self.combine(samples.collect())
+    }
+
+    pub(crate) fn config(&self) -> &Config {
+        &self.inner.config
+    }
+
+    /// Queries each source concurrently with a burst: plain ones at their address, NTS
+    /// ones by name. The bursts are in the order of `sources`.
+    pub(crate) async fn gather(
+        &self,
+        sources: Vec<(Server, Option<SocketAddr>)>,
+    ) -> Vec<Result<Vec<Sample>, Error>> {
+        let len = sources.len();
+        let count = u32::try_from(len).unwrap_or(u32::MAX).max(1);
+        let config = &self.inner.config;
+
+        let mut tasks = JoinSet::new();
+        for (index, (server, addr)) in (0u32..).zip(sources) {
+            let stagger = if config.samples > 1 {
+                config
+                    .interval
+                    .saturating_mul(index)
+                    .checked_div(count)
+                    .unwrap_or_default()
+            } else {
+                Duration::ZERO
+            };
+            let client = self.clone();
+            tasks.spawn(async move {
+                if !stagger.is_zero() {
+                    sleep(stagger).await;
+                }
+                let result = match addr {
+                    Some(addr) => client.burst(&server, &mut Link::Plain(addr)).await,
+                    None => client.query_burst(&server).await,
+                };
+                (index, result)
+            });
+        }
+        let mut results = vec![Err(Error::NoResponse); len];
+        while let Some(joined) = tasks.join_next().await {
+            if let Ok((index, result)) = joined
+                && let Some(slot) = usize::try_from(index).ok().and_then(|i| results.get_mut(i))
+            {
+                *slot = result;
+            }
+        }
+        results
+    }
+
+    pub(crate) fn combine(&self, samples: Vec<Sample>) -> Result<Measurement, Error> {
+        let config = &self.inner.config;
+        if samples.len() < config.min_servers {
+            return Err(Error::TooFewServers {
+                answered: samples.len(),
+                required: config.min_servers,
+            });
+        }
+        combine(samples, config)
+    }
+
+    /// Queries one server with a burst of [`Config::samples`] exchanges, returning the
+    /// lowest-delay one. A pool is queried at its first address.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Denied`] if the server sent a `DENY` or `RSTR` Kiss-o'-Death: do not
+    ///   query it again.
+    /// - [`Error::RateLimited`] if it sent `RATE` before any exchange succeeded.
+    /// - [`Error::NoResponse`], [`Error::Unsynchronized`], [`Error::DelayExceeded`] or
+    ///   [`Error::NtsNak`] if no exchange succeeded.
+    /// - NTS key exchange errors: [`Error::Tls`], [`Error::KeProtocol`],
+    ///   [`Error::KeServerError`], [`Error::KeBackoff`].
+    pub async fn query(&self, server: &Server) -> Result<Sample, Error> {
+        filter(&self.query_burst(server).await?).ok_or(Error::NoResponse)
+    }
+
+    /// Every exchange of a burst that succeeded; at least one.
+    async fn query_burst(&self, server: &Server) -> Result<Vec<Sample>, Error> {
+        if server.kind != ServerKind::Nts {
+            let addr = *resolve(server).await.first().ok_or(Error::Resolve)?;
+            return self.burst(server, &mut Link::Plain(addr)).await;
+        }
+        #[cfg(feature = "nts")]
+        {
+            let sessions = &self.inner.sessions;
+            let session = sessions.take(server, &self.inner.config.nts).await?;
+            let mut link = Link::Nts(Box::new(session));
+            let result = self.burst(server, &mut link).await;
+            if let Link::Nts(session) = link {
+                sessions.put(server, *session, result.is_ok());
+            }
+            result
+        }
+        #[cfg(not(feature = "nts"))]
+        Err(Error::NtsUnavailable)
+    }
+
+    async fn burst(&self, server: &Server, link: &mut Link) -> Result<Vec<Sample>, Error> {
+        let config = &self.inner.config;
+        let start = Instant::now();
+        let mut samples = Vec::new();
+        let mut error = Error::NoResponse;
+        for index in 0..u32::from(config.samples.max(1)) {
+            if let Some(due) = start.checked_add(config.interval.saturating_mul(index))
+                && due > Instant::now()
+            {
+                sleep_until(due).await;
+            }
+            match self.exchange(server, link).await {
+                Ok(sample) => samples.push(sample),
+                Err(Error::Denied) => return Err(Error::Denied),
+                Err(Error::RateLimited) => {
+                    error = Error::RateLimited;
+                    break;
+                }
+                // RFC 8915 §5.7: the server lost the cookie key, so the cookies left are
+                // as dead; the next query runs a fresh key exchange.
+                #[cfg(feature = "nts")]
+                Err(Error::NtsNak) => {
+                    if let Link::Nts(session) = link {
+                        session.discard_cookies();
+                    }
+                    error = Error::NtsNak;
+                    break;
+                }
+                Err(err) => error = err,
+            }
+        }
+        if samples.is_empty() {
+            return Err(error);
+        }
+        Ok(samples)
+    }
+
+    async fn exchange(&self, server: &Server, link: &mut Link) -> Result<Sample, Error> {
+        let wait = self.inner.config.timeout;
+        let transmit = u64::from_ne_bytes(random()?);
+        let header = Header::client(transmit);
+        let (addr, exchange) = match link {
+            Link::Plain(addr) => {
+                let decode = |packet: &[u8]| Header::decode(packet).map(|(header, _)| Ok(header));
+                let exchange = exchange(*addr, &header.encode(), transmit, wait, decode).await?;
+                (*addr, exchange)
+            }
+            #[cfg(feature = "nts")]
+            Link::Nts(session) => {
+                let (request, uid) = session.request(&header)?.ok_or(Error::NoResponse)?;
+                let addr = session.addr;
+                let verify = |packet: &[u8]| match session.verify(packet, &uid) {
+                    Verdict::Valid(header) => Some(Ok(header)),
+                    Verdict::Nak => Some(Err(Error::NtsNak)),
+                    Verdict::Invalid => None,
+                };
+                (
+                    addr,
+                    exchange(addr, &request, transmit, wait, verify).await?,
+                )
+            }
+        };
+        let sample = Sample::new(
+            server.to_string(),
+            addr,
+            &exchange.header,
+            exchange.t1,
+            exchange.t4,
+            exchange.received,
+        )?;
+        if server.max_delay.is_some_and(|max| sample.delay > max) {
+            return Err(Error::DelayExceeded);
+        }
+        Ok(Sample {
+            stratum: sample.stratum.max(server.min_stratum),
+            selection: Selection {
+                prefer: server.prefer,
+                noselect: server.noselect,
+                trust: server.trust,
+            },
+            ..sample
+        })
+    }
+}
+
+/// The sources behind `servers`, selectable and trusted first: a pool's addresses up to [`POOL_SOURCES`],
+/// another plain server's first address, and NTS servers by name, as their NTP address
+/// comes from the key exchange. Repeated servers and addresses, and names that do not
+/// resolve, are dropped.
+async fn sources(servers: &[Server]) -> Vec<(Server, Option<SocketAddr>)> {
+    let mut unique = HashSet::new();
+    let mut lookups = JoinSet::new();
+    for (index, server) in (0usize..).zip(servers) {
+        if !unique.insert(server) {
+            continue;
+        }
+        let server = server.clone();
+        lookups.spawn(async move {
+            let addrs = if server.kind == ServerKind::Nts {
+                vec![None]
+            } else {
+                resolve(&server).await.into_iter().map(Some).collect()
+            };
+            (index, server, addrs)
+        });
+    }
+    let mut resolved = lookups.join_all().await;
+    resolved.sort_unstable_by_key(|(index, server, _)| (server.noselect, !server.trust, *index));
+
+    let mut seen = HashSet::new();
+    resolved
+        .into_iter()
+        .flat_map(|(_, server, addrs)| {
+            addrs
+                .into_iter()
+                .filter(|addr| addr.is_none_or(|addr| seen.insert(addr)))
+                .map(move |addr| (server.clone(), addr))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// A plain server's first address, or a pool's first [`POOL_SOURCES`].
+async fn resolve(server: &Server) -> Vec<SocketAddr> {
+    let wanted = if server.kind == ServerKind::Pool {
+        POOL_SOURCES
+    } else {
+        1
+    };
+    lookup_host((server.host.as_str(), server.port))
+        .await
+        .map(|addrs| addrs.take(wanted).collect())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests;

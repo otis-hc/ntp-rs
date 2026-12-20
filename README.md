@@ -1,0 +1,77 @@
+# ntp-rs
+
+[![docs.rs](https://img.shields.io/docsrs/ntp-rs)](https://docs.rs/ntp-rs)
+[![MSRV](https://img.shields.io/badge/MSRV-1.95-blue)](https://tee-git.com/hacer-bark/ntp-rs/blob/main/Cargo.toml)
+[![License: 0BSD](https://img.shields.io/badge/license-0BSD-blue)](https://tee-git.com/hacer-bark/ntp-rs/blob/main/LICENSE)
+
+A Rust client for [NTP](https://www.rfc-editor.org/rfc/rfc5905) and
+[NTS](https://www.rfc-editor.org/rfc/rfc8915) on `tokio`: precise time
+from several servers, authenticated with Network Time Security.
+
+It measures the clock. Setting it is left to the caller.
+
+## Features
+
+- **Selection:** concurrent queries, the RFC 5905 intersection
+  algorithm, at least three agreeing servers by default.
+- **Accuracy:** kernel send and receive timestamps on Linux
+  (`SO_TIMESTAMPING`), lowest-delay exchange of each burst.
+- **NTS:** TLS 1.3 key exchange, `AEAD_AES_SIV_CMAC_256` and
+  `AEAD_AES_128_GCM_SIV`, single-use cookies.
+- **Privacy:** data-minimized requests from a fresh random port.
+- **Pools:** NTP Pool zones expand to their addresses and combine
+  with fixed servers.
+- **Long-running:** `Sources` bans bad servers and replaces them
+  with spares or fresh pool members.
+- **Chrony options:** `prefer`, `noselect`, `trust`, `minstratum`,
+  `maxdelay` per server.
+
+## Install
+
+```toml
+[dependencies]
+ntp-rs = "0.1"
+tokio = { version = "1", features = ["macros", "rt"] }
+```
+
+## Example
+
+```rust
+use ntp_rs::{Client, Config};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), ntp_rs::Error> {
+    let client = Client::new(Config::default());
+    let time = client.measure_well_known().await?;
+    println!("Offset {} ± {:?}", time.offset, time.root_distance);
+    Ok(())
+}
+```
+
+`cargo run --example measure` also queries each built-in server.
+
+## Feature flags
+
+| Feature | Default | NTS backend |
+|---|---|---|
+| `glomar` | yes | [glomar](https://docs.rs/glomar), both AEADs |
+| `aws-lc-rs` | no | [aws-lc-rs](https://docs.rs/aws-lc-rs), GCM-SIV only |
+
+Without either, only plain NTP is available.
+
+## Docs
+
+- [How a measurement works](https://docs.rs/ntp-rs/latest/ntp_rs/#how-a-measurement-works)
+- [Long-running use](https://docs.rs/ntp-rs/latest/ntp_rs/#long-running-use)
+- [Per-server options](https://docs.rs/ntp-rs/latest/ntp_rs/#per-server-options)
+- [Built-in servers](https://docs.rs/ntp-rs/latest/ntp_rs/#built-in-servers)
+- [Security](https://docs.rs/ntp-rs/latest/ntp_rs/#security)
+
+## License
+
+Licensed under the
+[0BSD license](https://tee-git.com/hacer-bark/ntp-rs/blob/main/LICENSE).
+
+Unless you explicitly state otherwise, any contribution intentionally
+submitted for inclusion in this crate shall be licensed as above,
+without any additional terms or conditions.

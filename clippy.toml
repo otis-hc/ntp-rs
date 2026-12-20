@@ -1,0 +1,3 @@
+# Lockfile-only: rustls-webpki's optional `ring` pins these, but no build of this crate
+# compiles it (`cargo tree --all-features --target all -i ring` is empty).
+allowed-duplicate-crates = ["getrandom", "windows-sys"]
