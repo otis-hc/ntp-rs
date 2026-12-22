@@ -43,8 +43,9 @@ pub struct Measurement {
     /// majority's.
     pub falsetickers: Vec<Sample>,
     /// The servers that answered but were not averaged: marked `noselect`, beyond
-    /// [`Config::max_distance`], survivors passed over for preferred ones, or beyond
-    /// three times the reference's root distance.
+    /// [`Config::max_distance`], an address already voting under another name,
+    /// survivors passed over for preferred ones, or beyond three times the reference's
+    /// root distance.
     pub unused: Vec<Sample>,
     /// The corrected time at `at`.
     time: SystemTime,
@@ -64,6 +65,21 @@ impl Measurement {
 
 /// Selects the truechimers among `samples` and combines them, as `config` directs.
 pub(crate) fn combine(samples: Vec<Sample>, config: &Config) -> Result<Measurement, Error> {
+    combine_reporting(samples, config, |_| {})
+}
+
+/// Report rejected samples even when too few survivors remain for a measurement.
+pub(crate) fn combine_reporting(
+    samples: Vec<Sample>,
+    config: &Config,
+    mut rejected: impl FnMut(&Sample),
+) -> Result<Measurement, Error> {
+    if samples.len() < config.min_servers {
+        return Err(Error::TooFewServers {
+            answered: samples.len(),
+            required: config.min_servers,
+        });
+    }
     let at = Instant::now();
     let wall = SystemTime::now();
     // RFC 5905 §11.2.1 `MAXDIST`: a wide interval agrees with anything, so it could
@@ -84,10 +100,12 @@ pub(crate) fn combine(samples: Vec<Sample>, config: &Config) -> Result<Measureme
         .map(|(sample, _)| sample.addr)
         .collect();
     let mut seen = HashSet::new();
-    candidates.retain(|(sample, _)| {
+    let aliases;
+    (candidates, aliases) = candidates.into_iter().partition(|(sample, _)| {
         (sample.selection.trust || !trusted_addrs.contains(&sample.addr))
             && seen.insert(sample.addr)
     });
+    unused.extend(aliases);
 
     // When any server is trusted, the trusted alone make the majority.
     let trusted = !trusted_addrs.is_empty();
@@ -102,6 +120,9 @@ pub(crate) fn combine(samples: Vec<Sample>, config: &Config) -> Result<Measureme
             let offset = i128::from(sample.offset.as_nanos());
             offset.saturating_sub(*distance) <= high && offset.saturating_add(*distance) >= low
         });
+    for (sample, _) in &falsetickers {
+        rejected(sample);
+    }
     if survivors.len() < config.min_servers {
         return Err(Error::TooFewServers {
             answered: survivors.len(),
@@ -369,8 +390,9 @@ mod tests {
             addr: trusted.addr,
             ..sample(rand::random(), Duration::ZERO)
         };
-        let time = combine(vec![alias, trusted.clone()], &config(1)).unwrap();
+        let time = combine(vec![alias.clone(), trusted.clone()], &config(1)).unwrap();
         assert_eq!(time.sources, [trusted]);
+        assert_eq!(time.unused, [alias]);
     }
 
     #[test]

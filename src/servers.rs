@@ -1,7 +1,11 @@
 //! Server addresses and the built-in public servers.
 
 use std::fmt;
+use std::net::SocketAddr;
 use std::time::Duration;
+
+use tokio::net::lookup_host;
+use tokio::time::timeout;
 
 /// The NTP UDP port (RFC 5905 §7.2).
 pub const NTP_PORT: u16 = 123;
@@ -10,6 +14,27 @@ pub const NTS_KE_PORT: u16 = 4460;
 /// The most addresses taken from one pool name: the NTP Pool asks clients to use no
 /// more than four of its servers.
 pub const POOL_SOURCES: usize = 4;
+
+/// The longest wait for a DNS lookup, so a stalled resolver cannot stall a measurement.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Count an IPv4 address and its IPv6-mapped form as one endpoint.
+pub(crate) fn canonical(addr: SocketAddr) -> SocketAddr {
+    if let SocketAddr::V6(v6) = addr
+        && let Some(ip) = v6.ip().to_ipv4_mapped()
+    {
+        return SocketAddr::from((ip, v6.port()));
+    }
+    addr
+}
+
+/// The addresses `host` resolves to; none if the lookup fails or times out.
+pub(crate) async fn lookup(host: &str, port: u16) -> Vec<SocketAddr> {
+    match timeout(LOOKUP_TIMEOUT, lookup_host((host, port))).await {
+        Ok(Ok(addrs)) => addrs.map(canonical).collect(),
+        _ => Vec::new(),
+    }
+}
 
 /// A time server, and the options that steer how its answers are used.
 ///

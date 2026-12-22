@@ -5,15 +5,14 @@ use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime};
 
-use tokio::net::lookup_host;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::client::Client;
 use crate::error::Error;
 use crate::sample::{Sample, filter};
-use crate::select::Measurement;
-use crate::servers::{Server, ServerKind};
+use crate::select::{Measurement, combine_reporting};
+use crate::servers::{Server, ServerKind, lookup};
 use crate::time::{Offset, unix_nanos};
 
 /// The slewing rate limit of Linux's `adjtime`: how fast the wall clock may drift from a
@@ -92,11 +91,11 @@ impl Source {
 ///
 /// Give it many servers and pools, then call [`Sources::measure`] periodically. The first
 /// measurement probes them all and keeps the [`SourcesConfig::max_sources`] closest
-/// (lowest root distance); the rest become spares. A source that answers badly
-/// [`SourcesConfig::max_strikes`] times in a row is banned for [`SourcesConfig::ban`], and
-/// one sent a `DENY` or `RSTR` Kiss-o'-Death at once. Before each measurement, missing
-/// sources are replaced by the best spares, and once those run out, by pool members
-/// that a fresh lookup turns up.
+/// (lowest root distance), ranking monitoring-only sources last. The rest become spares.
+/// A source that answers badly [`SourcesConfig::max_strikes`] times in a row is banned
+/// for [`SourcesConfig::ban`]. A `DENY` or `RSTR` Kiss-o'-Death triggers an immediate ban.
+/// Before each measurement, the best spares fill vacancies. Once the spares run out,
+/// a fresh lookup supplies new pool members.
 ///
 /// A measurement that no source answers is blamed on the local network: nobody is
 /// struck.
@@ -224,15 +223,15 @@ impl Sources {
                 filter(source.history.make_contiguous())
             })
             .collect();
-        let measurement = self
-            .client
-            .combine(filtered.iter().flatten().cloned().collect());
+        let mut falsetickers = HashSet::new();
+        let measurement = combine_reporting(
+            filtered.iter().flatten().cloned().collect(),
+            self.client.config(),
+            |sample| {
+                falsetickers.insert(sample.addr);
+            },
+        );
         let now = Instant::now();
-
-        let falsetickers: HashSet<SocketAddr> = measurement
-            .as_ref()
-            .map(|time| time.falsetickers.iter().map(|sample| sample.addr).collect())
-            .unwrap_or_default();
         let max_distance = self.client.config().max_distance;
         let ban_until = now.checked_add(self.config.ban).unwrap_or(now);
         for ((index, burst), sample) in active.into_iter().zip(bursts).zip(filtered) {
@@ -340,8 +339,8 @@ impl Sources {
         }
     }
 
-    /// The sources in `state`, best first: fewest strikes, then lowest root distance,
-    /// then untried, in the order found.
+    /// Voting sources first, then monitoring sources. Within each group, fewest
+    /// strikes, then lowest root distance, then untried in discovery order.
     fn ranked(&self, state: SourceState) -> Vec<usize> {
         let mut indices: Vec<usize> = (0..self.known.len())
             .filter(|&index| self.state(index) == Some(state))
@@ -349,6 +348,7 @@ impl Sources {
         indices.sort_by_key(|&index| {
             self.known.get(index).map(|source| {
                 (
+                    source.server.noselect,
                     source.strikes,
                     source.root_distance.is_none(),
                     source.root_distance,
@@ -377,10 +377,8 @@ impl Sources {
                 let addrs: Vec<Option<SocketAddr>> = if server.kind == ServerKind::Nts {
                     vec![None]
                 } else {
-                    lookup_host((server.host.as_str(), server.port))
-                        .await
-                        .map(|addrs| addrs.map(Some).collect())
-                        .unwrap_or_default()
+                    let addrs = lookup(&server.host, server.port).await;
+                    addrs.into_iter().map(Some).collect()
                 };
                 (index, server, addrs)
             });
@@ -493,6 +491,52 @@ mod tests {
             in_state(&sources, |state| matches!(state, SourceState::Banned(_))),
             sorted(vec![liar, silent, fading])
         );
+    }
+
+    #[tokio::test]
+    async fn grades_falsetickers_even_when_too_few_survive() {
+        let skew = rand::random_range(-1_000_000_000..1_000_000_000);
+        let liar = serve_ntp(skew + 3_600_000_000_000).await;
+        let servers = vec![serve_ntp(skew).await, serve_ntp(skew).await, liar.clone()];
+        let client = Client::new(Config {
+            samples: 1,
+            min_servers: 3,
+            ..Config::default()
+        });
+        let mut sources = Sources::new(client, servers, SourcesConfig::default());
+        assert_eq!(
+            sources.measure().await,
+            Err(crate::Error::TooFewServers {
+                answered: 2,
+                required: 3
+            })
+        );
+        for source in sources.sources() {
+            assert_eq!(source.strikes, u8::from(source.server == liar));
+        }
+    }
+
+    #[tokio::test]
+    async fn monitoring_cannot_displace_the_only_voter() {
+        let monitor = Server {
+            noselect: true,
+            ..serve_ntp(0).await
+        };
+        let voter = serve_ntp_with(0, Duration::from_millis(20), usize::MAX).await;
+        let client = Client::new(Config {
+            samples: 1,
+            min_servers: 1,
+            ..Config::default()
+        });
+        let config = SourcesConfig {
+            max_sources: 1,
+            ..SourcesConfig::default()
+        };
+        let mut sources = Sources::new(client, vec![monitor, voter], config);
+        sources.measure().await.unwrap();
+        let next = sources.measure().await.unwrap();
+        assert_eq!(next.sources.len(), 1);
+        assert_eq!(next.unused, []);
     }
 
     #[tokio::test]

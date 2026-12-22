@@ -85,7 +85,18 @@ async fn pools_expand_and_addresses_count_once() {
         ..Server::ntp("127.0.0.1")
     };
     let nts = Server::nts("localhost");
-    let found = sources(&[plain.clone(), pool.clone(), nts.clone(), plain.clone()]).await;
+    let mapped = Server {
+        port,
+        ..Server::ntp("::ffff:127.0.0.1")
+    };
+    let found = sources(&[
+        plain.clone(),
+        pool.clone(),
+        mapped,
+        nts.clone(),
+        plain.clone(),
+    ])
+    .await;
 
     let loopback = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     assert_eq!(found[0], (plain, Some(loopback)));

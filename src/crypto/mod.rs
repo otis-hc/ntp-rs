@@ -6,6 +6,9 @@ mod backend;
 #[cfg(all(feature = "glomar", not(feature = "aws-lc-rs")))]
 #[path = "glomar.rs"]
 mod backend;
+// `aws-lc-rs` takes precedence; `glomar` stays enabled but unused, as with `--all-features`.
+#[cfg(all(feature = "glomar", feature = "aws-lc-rs"))]
+use {glomar as _, glomar_rustls as _};
 #[cfg(not(any(feature = "glomar", feature = "aws-lc-rs")))]
 compile_error!("the `nts` feature needs a crypto backend: `glomar` or `aws-lc-rs`");
 

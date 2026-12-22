@@ -41,9 +41,7 @@ pub(super) fn keep_enabled() -> Option<std::net::UdpSocket> {
 /// Reads one datagram without blocking, with its arrival time in Unix nanoseconds if the
 /// kernel attached one.
 pub(super) fn recv(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, Option<i128>)> {
-    let mut iov = [IoSliceMut::new(buf)];
-    let (len, arrival) = read(socket, &mut iov, MsgFlags::MSG_DONTWAIT)?;
-    Ok((len, arrival))
+    read(socket, &mut [IoSliceMut::new(buf)], MsgFlags::MSG_DONTWAIT)
 }
 
 /// When the socket's one request left the stack, from its error queue. By the time a

@@ -10,14 +10,14 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::net::{TcpStream, lookup_host};
+use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use zeroize::Zeroizing;
 
 use super::{MAX_COOKIE_LEN, NtsConfig, Session};
 use crate::crypto::{self, Aead, Key};
 use crate::error::Error;
-use crate::servers::{NTP_PORT, Server};
+use crate::servers::{NTP_PORT, Server, lookup};
 
 const ALPN: &[u8] = b"ntske/1";
 const EXPORTER_LABEL: &[u8] = b"EXPORTER-network-time-security";
@@ -46,10 +46,7 @@ pub(super) async fn establish(server: &Server, config: &NtsConfig) -> Result<Ses
     let connector = TlsConnector::from(Arc::new(client_config(config)?));
 
     let mut tcp = Err(Error::Resolve);
-    for addr in lookup_host((server.host.as_str(), server.port))
-        .await
-        .map_err(|_e| Error::Resolve)?
-    {
+    for addr in lookup(&server.host, server.port).await {
         tcp = TcpStream::connect(addr).await.map_err(|err| tls(&err));
         if tcp.is_ok() {
             break;
@@ -100,10 +97,9 @@ pub(super) async fn establish(server: &Server, config: &NtsConfig) -> Result<Ses
     let port = response.port.unwrap_or(NTP_PORT);
     let addr = match host.parse::<IpAddr>() {
         Ok(ip) => SocketAddr::new(ip, port),
-        Err(_) => lookup_host((host.trim_end_matches('.'), port))
+        Err(_) => *lookup(host.trim_end_matches('.'), port)
             .await
-            .ok()
-            .and_then(|mut addrs| addrs.next())
+            .first()
             .ok_or(Error::Resolve)?,
     };
     Ok(Session::new(

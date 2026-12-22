@@ -5,7 +5,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::net::lookup_host;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, sleep_until};
 
@@ -16,7 +15,7 @@ use crate::packet::Header;
 use crate::random;
 use crate::sample::{Sample, Selection, filter};
 use crate::select::{Measurement, combine};
-use crate::servers::{self, POOL_SOURCES, Server, ServerKind};
+use crate::servers::{self, POOL_SOURCES, Server, ServerKind, lookup};
 use transport::exchange;
 
 #[cfg(target_os = "linux")]
@@ -148,7 +147,7 @@ impl Client {
     pub async fn measure(&self, servers: &[Server]) -> Result<Measurement, Error> {
         let bursts = self.gather(sources(servers).await).await;
         let samples = bursts.iter().flatten().filter_map(|burst| filter(burst));
-        self.combine(samples.collect())
+        combine(samples.collect(), self.config())
     }
 
     pub(crate) fn config(&self) -> &Config {
@@ -199,17 +198,6 @@ impl Client {
         results
     }
 
-    pub(crate) fn combine(&self, samples: Vec<Sample>) -> Result<Measurement, Error> {
-        let config = &self.inner.config;
-        if samples.len() < config.min_servers {
-            return Err(Error::TooFewServers {
-                answered: samples.len(),
-                required: config.min_servers,
-            });
-        }
-        combine(samples, config)
-    }
-
     /// Queries one server with a burst of [`Config::samples`] exchanges, returning the
     /// lowest-delay one. A pool is queried at its first address.
     ///
@@ -239,7 +227,7 @@ impl Client {
             let mut link = Link::Nts(Box::new(session));
             let result = self.burst(server, &mut link).await;
             if let Link::Nts(session) = link {
-                sessions.put(server, *session, result.is_ok());
+                sessions.put(server, *session);
             }
             result
         }
@@ -376,10 +364,9 @@ async fn resolve(server: &Server) -> Vec<SocketAddr> {
     } else {
         1
     };
-    lookup_host((server.host.as_str(), server.port))
-        .await
-        .map(|addrs| addrs.take(wanted).collect())
-        .unwrap_or_default()
+    let mut addrs = lookup(&server.host, server.port).await;
+    addrs.truncate(wanted);
+    addrs
 }
 
 #[cfg(test)]

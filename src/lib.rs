@@ -142,7 +142,9 @@
 //! - **AEAD:** `AEAD_AES_SIV_CMAC_256`, `AEAD_AES_128_GCM_SIV`. For the latter, chrony's
 //!   compliant exporter context is negotiated.
 //! - **Cookies:** single use, so requests are unlinkable.
-//! - **Errors:** NTS NAK handling and key exchange backoff (RFC 8915 §4.2).
+//! - **Errors:** NTS NAK handling and key exchange backoff (RFC 8915 §4.2). A session
+//!   spent without a valid response counts as a failed key exchange, so a server that
+//!   only NAKs or never answers cannot drive a loop of key exchanges (RFC 8915 §5.7).
 //! - **Certificates:** checked against Mozilla's roots (`webpki-roots`) unless
 //!   [`NtsConfig::roots`] is set.
 //! - **Bootstrapping:** [`NtsConfig::verify_time`] checks certificates at a supplied time

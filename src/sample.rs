@@ -115,8 +115,14 @@ impl Sample {
         if processing < 0 || processing > round_trip {
             return Err(Error::Unsynchronized);
         }
-        let offset = to_nanos(diff(t2, t1).saturating_add(diff(t3, t4))).div_euclid(2);
-        let delay = to_nanos(round_trip.saturating_sub(processing));
+        let delay = round_trip.saturating_sub(processing);
+        let (forward, backward) = (diff(t2, t1), diff(t3, t4));
+        // Opposite era choices near the half-era boundary would cancel in the mean.
+        if forward.saturating_sub(backward) != delay {
+            return Err(Error::Unsynchronized);
+        }
+        let offset = to_nanos(forward.saturating_add(backward)).div_euclid(2);
+        let delay = to_nanos(delay);
 
         Ok(Self {
             server,
@@ -270,6 +276,24 @@ mod tests {
         let delay = i128::try_from(sample.delay.as_nanos()).unwrap();
         assert!((delay - 2 * leg).abs() <= 1, "{delay} vs {}", 2 * leg);
         assert_eq!(sample.leap, Leap::None);
+    }
+
+    #[test]
+    fn rejects_ambiguous_half_era_offset() {
+        let local = rand::random_range(1..1_u64 << 62);
+        let remote = local + (1 << 63);
+        let header = server_header(remote, remote);
+        assert_eq!(
+            Sample::new(
+                String::new(),
+                ADDR,
+                &header,
+                local,
+                local + 2,
+                Instant::now()
+            ),
+            Err(Error::Unsynchronized)
+        );
     }
 
     #[test]

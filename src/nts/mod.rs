@@ -71,6 +71,8 @@ pub(crate) struct Session {
     c2s: Key,
     s2c: Key,
     cookies: VecDeque<Vec<u8>>,
+    /// Whether any response was authentic.
+    answered: bool,
 }
 
 /// Cookies link the exchanges they are used in (RFC 8915 §9.1): kept out of logs.
@@ -104,11 +106,12 @@ impl Session {
         cookies: Vec<Vec<u8>>,
     ) -> Self {
         let mut session = Self {
-            addr,
+            addr: crate::servers::canonical(addr),
             aead,
             c2s,
             s2c,
             cookies: VecDeque::new(),
+            answered: false,
         };
         session.store(cookies);
         session
@@ -196,6 +199,7 @@ impl Session {
                 .map(|field| field.value.to_vec())
                 .collect(),
         );
+        self.answered = true;
         Verdict::Valid(header)
     }
 
@@ -228,12 +232,13 @@ impl Session {
 
 /// Per-server sessions and key exchange backoff, shared by a client's queries.
 #[derive(Debug, Default)]
-pub(crate) struct Sessions(Mutex<HashMap<Server, Entry>>);
+pub(crate) struct Sessions(Mutex<HashMap<(String, u16), Entry>>);
 
 #[derive(Debug, Default)]
 struct Entry {
     session: Option<Session>,
-    /// Failures since the last session that produced a valid response.
+    /// Failed key exchanges and sessions spent without a valid response, since the last
+    /// valid response.
     failures: u32,
     retry_at: Option<Instant>,
 }
@@ -265,22 +270,34 @@ impl Sessions {
         result
     }
 
-    /// Returns a session after use. `confirmed` when it produced a valid response, which
-    /// resets the backoff (RFC 8915 §4.2).
-    pub(crate) fn put(&self, server: &Server, session: Session, confirmed: bool) {
+    /// Returns a session after use. One that produced a valid response resets the
+    /// backoff (RFC 8915 §4.2); one spent without any counts as a failed key exchange, so
+    /// a server that only NAKs or never answers cannot drive a loop of key exchanges
+    /// (RFC 8915 §5.7).
+    pub(crate) fn put(&self, server: &Server, session: Session) {
+        if !session.answered && session.cookies.is_empty() {
+            return self.failed(server);
+        }
         self.update(server, |entry| {
-            if confirmed {
+            if session.answered {
                 entry.failures = 0;
                 entry.retry_at = None;
             }
-            entry.session = Some(session);
+            if !session.cookies.is_empty()
+                && (session.answered || !entry.session.as_ref().is_some_and(|s| s.answered))
+            {
+                entry.session = Some(session);
+            }
         });
     }
 
-    /// Records a failed key exchange, or a session the server rejected.
-    pub(crate) fn failed(&self, server: &Server) {
+    /// Records a failed key exchange, or a session spent without a valid response.
+    fn failed(&self, server: &Server) {
         self.update(server, |entry| {
-            entry.session = None;
+            // Another query may have returned a working session in the meantime.
+            if entry.session.as_ref().is_some_and(|s| s.answered) {
+                return;
+            }
             entry.failures = entry.failures.saturating_add(1);
             entry.retry_at = Instant::now().checked_add(ke::backoff(entry.failures));
         });
@@ -288,7 +305,8 @@ impl Sessions {
 
     fn update<T>(&self, server: &Server, change: impl FnOnce(&mut Entry) -> T) -> T {
         let mut entries = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        change(entries.entry(server.clone()).or_default())
+        let endpoint = (server.host.to_ascii_lowercase(), server.port);
+        change(entries.entry(endpoint).or_default())
     }
 }
 
@@ -298,8 +316,10 @@ mod tests {
 
     use std::net::SocketAddr;
 
-    use super::{MAX_COOKIES, Verdict};
+    use super::{MAX_COOKIES, NtsConfig, Sessions, Verdict};
+    use crate::error::Error;
     use crate::packet::Header;
+    use crate::servers::Server;
     use crate::test_fixtures::{FakeNts, session_pair};
 
     #[test]
@@ -333,5 +353,42 @@ mod tests {
             client.verify(&FakeNts::nak(&request), &rand::random()),
             Verdict::Invalid
         );
+    }
+
+    #[tokio::test]
+    async fn sessions_spent_unanswered_back_off() {
+        let sessions = Sessions::default();
+        let server = Server::nts("localhost");
+
+        let (mut spent, _) = session_pair();
+        spent.discard_cookies();
+        sessions.put(&server, spent);
+        let alias = Server {
+            prefer: true,
+            ..Server::nts("LOCALHOST")
+        };
+        let retry = sessions.take(&alias, &NtsConfig::default()).await;
+        assert!(matches!(retry, Err(Error::KeBackoff(_))), "{retry:?}");
+
+        // One authentic response resets the backoff, even once the cookies run out.
+        let (mut answered, fake) = session_pair();
+        let (request, uid) = answered
+            .request(&Header::client(rand::random()))
+            .unwrap()
+            .unwrap();
+        let response = fake.respond(&request).unwrap();
+        assert!(matches!(
+            answered.verify(&response, &uid),
+            Verdict::Valid(_)
+        ));
+        sessions.put(&server, answered);
+        sessions.failed(&alias);
+        let mut cached = sessions.take(&server, &NtsConfig::default()).await.unwrap();
+        assert!(cached.answered);
+        cached.discard_cookies();
+        sessions.put(&server, cached);
+        sessions.update(&server, |entry| {
+            assert_eq!((entry.failures, entry.retry_at), (0, None));
+        });
     }
 }

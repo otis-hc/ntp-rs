@@ -44,10 +44,13 @@ pub enum Error {
     /// The NTS-KE response was malformed, or offered no protocol or AEAD algorithm in
     /// common.
     KeProtocol,
-    /// An NTS-KE attempt failed recently; retry after this long (RFC 8915 §4.2).
+    /// An NTS-KE attempt failed recently, or its session got no valid response; retry
+    /// after this long (RFC 8915 §4.2).
     KeBackoff(Duration),
     /// The server could not use the NTS cookie (`NTSN` kiss code, RFC 8915 §5.7). The
-    /// session's cookies are discarded and the next query runs a fresh key exchange.
+    /// session's cookies are discarded and a later query runs a fresh key exchange,
+    /// immediately if the session had produced a valid response, otherwise once the
+    /// backoff allows.
     NtsNak,
 }
 
