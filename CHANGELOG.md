@@ -10,7 +10,7 @@ compatible.
 
 ## [Unreleased]
 
-## 0.1.0 - 2026-12-22
+## [0.1.0] - 2026-12-22
 
 Initial release.
 
@@ -28,3 +28,5 @@ Initial release.
 - Per-server `prefer`, `noselect`, `trust`, `min_stratum` and `max_delay` options.
 - `Sources` for periodic measurements, with per-source history, temporary
   bans and replacement from spares or fresh pool lookups.
+
+[0.1.0]: https://crates.io/crates/ntp-rs/0.1.0
