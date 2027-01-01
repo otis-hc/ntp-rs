@@ -138,12 +138,12 @@ impl fmt::Display for Server {
 }
 
 /// Public NTS servers of five independent operators, so a majority cannot share a
-/// failure: Cloudflare (anycast), Netnod (Sweden), PTB (Germany), SIDN Labs (the
-/// Netherlands) and System76 (United States).
+/// failure: DFM (Denmark), Netnod (Sweden), PTB (Germany), SIDN Labs (the Netherlands)
+/// and System76 (United States).
 #[must_use]
 pub fn nts() -> Vec<Server> {
     [
-        "time.cloudflare.com",
+        "time.dfm.dk",
         "nts.netnod.se",
         "ptbtime1.ptb.de",
         "nts.time.nl",

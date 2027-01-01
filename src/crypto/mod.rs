@@ -12,9 +12,51 @@ use {glomar as _, glomar_rustls as _};
 #[cfg(not(any(feature = "glomar", feature = "aws-lc-rs")))]
 compile_error!("the `nts` feature needs a crypto backend: `glomar` or `aws-lc-rs`");
 
-pub(crate) use backend::{SUPPORTED, tls_provider};
+use std::sync::LazyLock;
+
+use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
+use rustls::pki_types::{SignatureVerificationAlgorithm, alg_id};
+use rustls::{NamedGroup, SignatureScheme};
+
+pub(crate) use backend::SUPPORTED;
 
 use crate::error::Error;
+
+type Algorithm = &'static dyn SignatureVerificationAlgorithm;
+type Scheme = (SignatureScheme, &'static [Algorithm]);
+
+/// The backend's certificate and handshake signatures, without [`is_small_curve`]'s.
+static SIGNATURES: LazyLock<(Vec<Algorithm>, Vec<Scheme>)> = LazyLock::new(|| {
+    let WebPkiSupportedAlgorithms { all, mapping } =
+        backend::tls_provider().signature_verification_algorithms;
+    let chain = all.iter().copied().filter(|alg| !is_small_curve(*alg));
+    // TLS 1.3 uses only a scheme's first algorithm.
+    let handshake = mapping
+        .iter()
+        .copied()
+        .filter(|(_, algs)| algs.first().is_some_and(|alg| !is_small_curve(*alg)));
+    (chain.collect(), handshake.collect())
+});
+
+/// The backend's TLS provider without elliptic curves under 384 bits, which NIST deprecates
+/// and disallows after 2027 (<https://csrc.nist.gov/projects/crypto-transitions/timelines>).
+///
+/// X25519 and P-256 remain as halves of the ML-KEM hybrids, which NIST allows.
+pub(crate) fn tls_provider() -> CryptoProvider {
+    let mut provider = backend::tls_provider();
+    provider
+        .kx_groups
+        .retain(|group| !matches!(group.name(), NamedGroup::X25519 | NamedGroup::secp256r1));
+    provider.signature_verification_algorithms = WebPkiSupportedAlgorithms {
+        all: &SIGNATURES.0,
+        mapping: &SIGNATURES.1,
+    };
+    provider
+}
+
+fn is_small_curve(alg: Algorithm) -> bool {
+    [alg_id::ECDSA_P256, alg_id::ED25519].contains(&alg.public_key_alg_id())
+}
 
 /// Tags are 16 bytes for every supported algorithm.
 pub(crate) const TAG_LEN: usize = 16;
@@ -110,7 +152,34 @@ impl Key {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-    use super::{Key, SUPPORTED};
+    use rustls::{NamedGroup, SignatureScheme};
+
+    use super::{Key, SUPPORTED, alg_id, tls_provider};
+
+    #[test]
+    fn tls_uses_no_curve_under_384_bits() {
+        let provider = tls_provider();
+        let groups: Vec<_> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert!(groups.contains(&NamedGroup::X25519MLKEM768));
+        assert!(groups.contains(&NamedGroup::secp384r1));
+        assert!(!groups.contains(&NamedGroup::X25519));
+        assert!(!groups.contains(&NamedGroup::secp256r1));
+
+        let signatures = provider.signature_verification_algorithms;
+        let schemes = signatures.supported_schemes();
+        assert!(schemes.contains(&SignatureScheme::ECDSA_NISTP384_SHA384));
+        assert!(schemes.contains(&SignatureScheme::RSA_PSS_SHA256));
+        assert!(!schemes.contains(&SignatureScheme::ECDSA_NISTP256_SHA256));
+        assert!(!schemes.contains(&SignatureScheme::ED25519));
+
+        let keys: Vec<_> = signatures
+            .all
+            .iter()
+            .map(|a| a.public_key_alg_id())
+            .collect();
+        assert!(keys.contains(&alg_id::ECDSA_P384) && keys.contains(&alg_id::RSA_ENCRYPTION));
+        assert!(!keys.contains(&alg_id::ECDSA_P256) && !keys.contains(&alg_id::ED25519));
+    }
 
     #[test]
     fn seals_and_opens_every_algorithm() {

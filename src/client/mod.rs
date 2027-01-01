@@ -209,7 +209,7 @@ impl Client {
     /// - [`Error::NoResponse`], [`Error::Unsynchronized`], [`Error::DelayExceeded`] or
     ///   [`Error::NtsNak`] if no exchange succeeded.
     /// - NTS key exchange errors: [`Error::Tls`], [`Error::KeProtocol`],
-    ///   [`Error::KeServerError`], [`Error::KeBackoff`].
+    ///   [`Error::KeServerError`], [`Error::KeServerWarning`], [`Error::KeBackoff`].
     pub async fn query(&self, server: &Server) -> Result<Sample, Error> {
         filter(&self.query_burst(server).await?).ok_or(Error::NoResponse)
     }
@@ -278,7 +278,7 @@ impl Client {
         let header = Header::client(transmit);
         let (addr, exchange) = match link {
             Link::Plain(addr) => {
-                let decode = |packet: &[u8]| Header::decode(packet).map(|(header, _)| Ok(header));
+                let decode = |packet: &[u8]| Header::decode(packet).map(|(header, _)| header);
                 let exchange = exchange(*addr, &header.encode(), transmit, wait, decode).await?;
                 (*addr, exchange)
             }
@@ -286,14 +286,21 @@ impl Client {
             Link::Nts(session) => {
                 let (request, uid) = session.request(&header)?.ok_or(Error::NoResponse)?;
                 let addr = session.addr;
+                // A NAK is unauthenticated, so it counts only if no valid response follows
+                // (RFC 8915 §5.7): a forged one could otherwise end the session.
+                let mut nak = false;
                 let verify = |packet: &[u8]| match session.verify(packet, &uid) {
-                    Verdict::Valid(header) => Some(Ok(header)),
-                    Verdict::Nak => Some(Err(Error::NtsNak)),
+                    Verdict::Valid(header) => Some(header),
+                    Verdict::Nak => {
+                        nak = true;
+                        None
+                    }
                     Verdict::Invalid => None,
                 };
+                let result = exchange(addr, &request, transmit, wait, verify).await;
                 (
                     addr,
-                    exchange(addr, &request, transmit, wait, verify).await?,
+                    result.map_err(|err| if nak { Error::NtsNak } else { err })?,
                 )
             }
         };

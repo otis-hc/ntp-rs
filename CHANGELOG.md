@@ -10,6 +10,26 @@ compatible.
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** NTS key exchange refuses elliptic curves under 384 bits, which
+  [NIST](https://csrc.nist.gov/projects/crypto-transitions/timelines) deprecates
+  and disallows after 2027: P-256 and Ed25519 signatures in certificates, chains
+  and handshakes, and P-256 and X25519 key exchange outside the ML-KEM hybrids.
+  Servers with such a certificate fail with `Error::Tls`: give yours a P-384 or
+  RSA one.
+- `servers::nts()` has `time.dfm.dk` in place of `time.cloudflare.com`, whose
+  certificate has a P-256 key. `servers::ntp()` keeps Cloudflare.
+
+### Fixed
+
+- An NTS NAK ends a session only if no valid response follows it before the
+  timeout (RFC 8915 §5.7). NAKs are unauthenticated, so a forged one could
+  discard the cookies and force a new key exchange.
+- NTS key exchange tries a server's addresses 250 ms apart (RFC 8305). An
+  address that never answered, such as a broken IPv6 route, used up the whole
+  timeout.
+
 ## [0.1.0] - 2026-12-22
 
 Initial release.

@@ -38,7 +38,7 @@ pub(super) async fn exchange(
     request: &[u8],
     transmit: u64,
     wait: Duration,
-    mut accept: impl FnMut(&[u8]) -> Option<Result<Header, Error>>,
+    mut accept: impl FnMut(&[u8]) -> Option<Header>,
 ) -> Result<Exchange, Error> {
     let local = if target.is_ipv4() {
         SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
@@ -107,7 +107,7 @@ pub(super) async fn exchange(
         let t1_rel = 0;
         let since_send = Duration::from_nanos(u64::try_from(t4_rel).unwrap_or_default());
         return Ok(Exchange {
-            header: header?,
+            header,
             t1: timestamp(wall_nanos.saturating_add(t1_rel)),
             t4: timestamp(wall_nanos.saturating_add(t4_rel)),
             received: sent.checked_add(since_send).unwrap_or(read),

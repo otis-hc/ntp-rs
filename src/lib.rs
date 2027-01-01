@@ -124,21 +124,30 @@
 //!
 //! # Built-in servers
 //!
-//! Five independent operators, none smearing leap seconds.
+//! Five independent operators per list, none smearing leap seconds.
 //!
 //! | Operator | [`servers::nts`] | [`servers::ntp`] |
 //! |---|---|---|
-//! | Cloudflare | `time.cloudflare.com` | `time.cloudflare.com` |
+//! | Cloudflare | —² | `time.cloudflare.com` |
+//! | DFM | `time.dfm.dk` | — |
 //! | Netnod | `nts.netnod.se`¹ | `ntp.se` |
 //! | PTB | `ptbtime1.ptb.de`¹ | `ptbtime1.ptb.de` |
 //! | SIDN Labs | `nts.time.nl` | `ntp.time.nl` |
 //! | System76 / NIST | `virginia.time.system76.com`¹ | `time.nist.gov` |
 //!
-//! ¹ = refuses the key exchange with the `aws-lc-rs` backend (no `AEAD_AES_SIV_CMAC_256`).
+//! - ¹ = refuses the key exchange with the `aws-lc-rs` backend (no
+//!   `AEAD_AES_SIV_CMAC_256`). The two servers left are under the default
+//!   [`Config::min_servers`], so [`Client::measure_well_known`] fails with that backend.
+//! - ² = its certificate has a P-256 key, see [NTS](#nts).
 //!
 //! # NTS
 //!
 //! - **Key exchange:** TLS 1.3, port [`servers::NTS_KE_PORT`] (4460).
+//! - **Elliptic curves:** 384 bits or more. [NIST] deprecates smaller ones and disallows
+//!   them after 2027. P-256 and Ed25519 are refused in certificates, chains and handshakes,
+//!   P-256 and X25519 in key exchange.
+//! - **Hybrid key exchange:** X25519 and P-256 are used only together with ML-KEM, as
+//!   NIST allows.
 //! - **AEAD:** `AEAD_AES_SIV_CMAC_256`, `AEAD_AES_128_GCM_SIV`. For the latter, chrony's
 //!   compliant exporter context is negotiated.
 //! - **Cookies:** single use, so requests are unlinkable.
@@ -181,6 +190,7 @@
 //! - [`Config::min_servers`] (3) lets the intersection algorithm outvote one lying server.
 //! - Client only: no server side.
 //!
+//! [NIST]: https://csrc.nist.gov/projects/crypto-transitions/timelines
 //! [NTP]: https://www.ntp.org/
 //! [NTS]: https://www.rfc-editor.org/rfc/rfc8915
 //! [RFC 5905]: https://www.rfc-editor.org/rfc/rfc5905

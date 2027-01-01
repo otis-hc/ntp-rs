@@ -3,7 +3,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -11,6 +11,8 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpStream;
+use tokio::task::JoinSet;
+use tokio::time::sleep;
 use tokio_rustls::TlsConnector;
 use zeroize::Zeroizing;
 
@@ -39,20 +41,16 @@ const PORT: u16 = 7;
 /// `nts-compliant-128gcm` specification).
 const COMPLIANT_128GCM_EXPORT: u16 = 1024;
 
+/// RFC 8305 §5: the recommended delay between connection attempts.
+const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
+
 /// Runs NTS-KE with `server`, returning a session for its NTP server.
 pub(super) async fn establish(server: &Server, config: &NtsConfig) -> Result<Session, Error> {
     let tls = |err: &dyn std::fmt::Display| Error::Tls(err.to_string());
     let name = ServerName::try_from(server.host.clone()).map_err(|err| tls(&err))?;
     let connector = TlsConnector::from(Arc::new(client_config(config)?));
 
-    let mut tcp = Err(Error::Resolve);
-    for addr in lookup(&server.host, server.port).await {
-        tcp = TcpStream::connect(addr).await.map_err(|err| tls(&err));
-        if tcp.is_ok() {
-            break;
-        }
-    }
-    let tcp = tcp?;
+    let tcp = connect(lookup(&server.host, server.port).await).await?;
     let peer = tcp.peer_addr().map_err(|err| tls(&err))?.ip();
     tcp.set_nodelay(true).map_err(|err| tls(&err))?;
 
@@ -109,6 +107,28 @@ pub(super) async fn establish(server: &Server, config: &NtsConfig) -> Result<Ses
         s2c,
         response.cookies,
     ))
+}
+
+/// Connects to the first of `addrs` to answer, starting one more attempt every
+/// [`ATTEMPT_DELAY`] (RFC 8305), so an address that never answers does not use up the
+/// time allowed for the key exchange.
+async fn connect(addrs: Vec<SocketAddr>) -> Result<TcpStream, Error> {
+    let mut attempts = JoinSet::new();
+    for (index, addr) in (0u32..).zip(addrs) {
+        attempts.spawn(async move {
+            sleep(ATTEMPT_DELAY.saturating_mul(index)).await;
+            TcpStream::connect(addr).await
+        });
+    }
+    let mut error = Error::Resolve;
+    while let Some(attempt) = attempts.join_next().await {
+        match attempt {
+            Ok(Ok(tcp)) => return Ok(tcp),
+            Ok(Err(err)) => error = Error::Tls(err.to_string()),
+            Err(_) => {}
+        }
+    }
+    Err(error)
 }
 
 fn client_config(config: &NtsConfig) -> Result<ClientConfig, Error> {
@@ -312,7 +332,7 @@ fn u16_value(body: &[u8]) -> Result<u16, Error> {
 
 /// When to give up on a server after `failures` failed exchanges: 10 s × 1.5^(n−1),
 /// up to five days (RFC 8915 §4.2).
-pub(super) fn backoff(failures: u32) -> std::time::Duration {
+pub(super) fn backoff(failures: u32) -> Duration {
     const MAX: u64 = 432_000;
     let mut secs = 10u64;
     for _ in 1..failures {
@@ -321,7 +341,7 @@ pub(super) fn backoff(failures: u32) -> std::time::Duration {
             break;
         }
     }
-    std::time::Duration::from_secs(secs.min(MAX))
+    Duration::from_secs(secs.min(MAX))
 }
 
 #[cfg(test)]
@@ -332,7 +352,7 @@ mod tests {
 
     use super::{
         AEAD_ALGORITHM, CRITICAL, END_OF_MESSAGE, ERROR, NEW_COOKIE, NEXT_PROTOCOL, PORT, Response,
-        SERVER, backoff, push_record, read_response,
+        SERVER, backoff, connect, push_record, read_response,
     };
     use crate::crypto::SUPPORTED;
     use crate::error::Error;
@@ -407,6 +427,17 @@ mod tests {
         );
         // No protocol, algorithm or cookie.
         assert_eq!(response(0x1234, &[]).await, Err(Error::KeProtocol));
+    }
+
+    #[tokio::test]
+    async fn connects_past_an_unresponsive_address() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = listener.local_addr().unwrap();
+        // RFC 5737 TEST-NET-1: nothing answers there.
+        let silent = std::net::SocketAddr::from(([192, 0, 2, 1], 4460));
+        let connecting = connect(vec![silent, local]);
+        let tcp = tokio::time::timeout(Duration::from_secs(2), connecting).await;
+        assert_eq!(tcp.unwrap().unwrap().peer_addr().unwrap(), local);
     }
 
     #[test]

@@ -17,7 +17,9 @@ It measures the clock. Setting it is left to the caller.
 - **Accuracy:** kernel send and receive timestamps on Linux
   (`SO_TIMESTAMPING`), lowest-delay exchange of each burst.
 - **NTS:** TLS 1.3 key exchange, `AEAD_AES_SIV_CMAC_256` and
-  `AEAD_AES_128_GCM_SIV`, single-use cookies.
+  `AEAD_AES_128_GCM_SIV`, single-use cookies. No elliptic curves
+  under 384 bits, which
+  [NIST disallows after 2027](https://csrc.nist.gov/projects/crypto-transitions/timelines).
 - **Privacy:** data-minimized requests from a fresh random port.
 - **Pools:** NTP Pool zones expand to their addresses and combine
   with fixed servers.

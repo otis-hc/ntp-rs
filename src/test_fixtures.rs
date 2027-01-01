@@ -210,7 +210,7 @@ mod nts {
     }
 
     /// An NTS-KE and NTS server on loopback, `skew_nanos` ahead. The certificate is for
-    /// `localhost`, issued by [`nts_ca`].
+    /// `localhost`, issued by [`nts_ca`]. A forged NAK outruns every response.
     pub(crate) async fn serve_nts(skew_nanos: i128) -> (Server, Arc<FakeNts>) {
         let fake = Arc::new(FakeNts::new(SUPPORTED[0], skew_nanos));
 
@@ -220,10 +220,10 @@ mod nts {
         tokio::spawn(async move {
             let mut buf = [0; 2048];
             while let Ok((len, from)) = udp.recv_from(&mut buf).await {
-                let response = ntp
-                    .respond(&buf[..len])
-                    .unwrap_or_else(|| FakeNts::nak(&buf[..len]));
-                udp.send_to(&response, from).await.unwrap();
+                udp.send_to(&FakeNts::nak(&buf[..len]), from).await.unwrap();
+                if let Some(response) = ntp.respond(&buf[..len]) {
+                    udp.send_to(&response, from).await.unwrap();
+                }
             }
         });
 
