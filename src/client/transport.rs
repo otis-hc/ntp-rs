@@ -3,13 +3,14 @@
 //! otherwise around the send and receive calls.
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 #[cfg(target_os = "linux")]
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
 use tokio::time::{Instant, timeout_at};
 
+use crate::clock::Clocks;
 use crate::error::Error;
 use crate::packet::{Header, MODE_SERVER, VERSION};
 use crate::time::{timestamp, unix_nanos};
@@ -18,13 +19,15 @@ use crate::time::{timestamp, unix_nanos};
 use crate::kernel;
 
 const MAX_PACKET: usize = 2048;
+/// Keeps the deadline within the range of `Instant`, whatever the configured timeout.
+const MAX_WAIT: Duration = Duration::from_hours(24);
 
 /// A response accepted for a request, with the local send and receive timestamps.
 pub(super) struct Exchange {
     pub(super) header: Header,
     pub(super) t1: u64,
     pub(super) t4: u64,
-    pub(super) received: Instant,
+    pub(super) received: Clocks,
 }
 
 /// Sends `request` from a fresh random port (RFC 9109) and waits up to `wait` for a
@@ -59,10 +62,10 @@ pub(super) async fn exchange(
     kernel::enable(&socket);
 
     let mut buf = [0; MAX_PACKET + 1];
-    let wall = SystemTime::now();
-    let sent = Instant::now();
+    let clocks = Clocks::read();
+    let sent = clocks.at;
     socket.send(request).await.map_err(|_e| Error::NoResponse)?;
-    let deadline = sent.checked_add(wait).unwrap_or(sent);
+    let deadline = sent.checked_add(wait.min(MAX_WAIT)).unwrap_or(sent);
     loop {
         let (len, arrival) = timeout_at(deadline, receive(&socket, &mut buf))
             .await
@@ -82,7 +85,7 @@ pub(super) async fn exchange(
         let Some(header) = echoes.then(|| accept(packet)).flatten() else {
             continue;
         };
-        let wall_nanos = unix_nanos(wall);
+        let wall_nanos = unix_nanos(clocks.wall);
         let elapsed = i128::try_from(read.duration_since(sent).as_nanos()).unwrap_or(i128::MAX);
         // Kernel stamps, relative to the send call: each is used only if it lies where it
         // must, between the send call and the read, which a clock step would break.
@@ -104,7 +107,7 @@ pub(super) async fn exchange(
             header,
             t1: timestamp(wall_nanos.saturating_add(t1_rel)),
             t4: timestamp(wall_nanos.saturating_add(t4_rel)),
-            received: sent.checked_add(since_send).unwrap_or(read),
+            received: clocks.after(since_send),
         });
     }
 }

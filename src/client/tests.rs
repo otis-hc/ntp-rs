@@ -9,7 +9,7 @@ use std::time::Duration;
 use super::{Client, Config, sources};
 use crate::client::servers::Server;
 use crate::error::Error;
-use crate::test_fixtures::serve_ntp;
+use crate::test_fixtures::{serve_ntp, serve_ntp_with};
 
 fn config() -> Config {
     Config {
@@ -152,4 +152,27 @@ async fn nts_end_to_end() {
         ..config()
     });
     assert!(client.query(&server).await.is_ok());
+}
+
+/// Silence must not add up to one timeout per sample.
+#[tokio::test]
+async fn silence_ends_a_burst_early() {
+    let silent = serve_ntp_with(0, Duration::ZERO, 0).await;
+    let client = Client::new(Config {
+        timeout: Duration::from_millis(300),
+        samples: 20,
+        interval: Duration::from_millis(5),
+        ..Config::default()
+    });
+    let start = tokio::time::Instant::now();
+    assert_eq!(client.query(&silent).await, Err(Error::NoResponse));
+    assert!(start.elapsed() < Duration::from_secs(1));
+
+    // No timeout is too long to wait for an answer.
+    let client = Client::new(Config {
+        timeout: Duration::MAX,
+        samples: 1,
+        ..Config::default()
+    });
+    assert!(client.query(&serve_ntp(0).await).await.is_ok());
 }

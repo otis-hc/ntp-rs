@@ -6,13 +6,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::task::JoinSet;
-use tokio::time::{Instant, sleep, sleep_until};
+use tokio::time::{Instant, sleep_until};
 
 #[cfg(feature = "nts")]
 use crate::client::nts::{NtsConfig, Session, Sessions, Verdict};
 use crate::client::sample::{Sample, Selection, filter};
 use crate::client::select::{Measurement, combine};
 use crate::client::servers::{POOL_SOURCES, Server, ServerKind, lookup};
+use crate::clock::Clocks;
 use crate::error::Error;
 #[cfg(target_os = "linux")]
 use crate::kernel;
@@ -33,8 +34,9 @@ mod transport;
 pub struct Config {
     /// How long each request waits for its response.
     pub timeout: Duration,
-    /// Exchanges per server and query. The one with the lowest delay is kept, as it
-    /// suffered the least queuing (RFC 5905 §10); more samples, better accuracy.
+    /// Exchanges per server and query, fewer if the server is slow to answer. The one with
+    /// the lowest delay is kept, as it suffered the least queuing (RFC 5905 §10), unless the
+    /// clock may have drifted further since. More samples, better accuracy.
     pub samples: u8,
     /// The spacing of a server's exchanges. RFC 5905 §13 bursts at two seconds; many
     /// servers rate-limit anything faster.
@@ -87,6 +89,14 @@ struct Inner {
     sessions: Sessions,
 }
 
+/// When a burst may start, and the latest its further exchanges may: a server that is slow
+/// to get ready has fewer of them, instead of holding up the others.
+#[derive(Clone, Copy)]
+struct Window {
+    opens: Instant,
+    closes: Option<Instant>,
+}
+
 /// How one server is reached.
 enum Link {
     Plain(SocketAddr),
@@ -132,6 +142,10 @@ impl Client {
     /// once, however many names lead to it. Each server's burst starts at a different
     /// point within [`Config::interval`], so responses do not contend for the receiving
     /// thread.
+    ///
+    /// A server that is slow to answer, or to finish its key exchange, gets fewer exchanges
+    /// instead of holding up the others. With the defaults, a measurement takes about 8 s,
+    /// and at most 15: 5 for DNS, then 10.
     ///
     /// # Example
     ///
@@ -181,14 +195,12 @@ impl Client {
             } else {
                 Duration::ZERO
             };
+            let window = self.window(stagger);
             let client = self.clone();
             tasks.spawn(async move {
-                if !stagger.is_zero() {
-                    sleep(stagger).await;
-                }
                 let result = match addr {
-                    Some(addr) => client.burst(&server, &mut Link::Plain(addr)).await,
-                    None => client.query_burst(&server).await,
+                    Some(addr) => client.burst(&server, &mut Link::Plain(addr), window).await,
+                    None => client.query_burst(&server, window).await,
                 };
                 (index, result)
             });
@@ -201,7 +213,25 @@ impl Client {
                 *slot = result;
             }
         }
+        // A step during one server's burst may have come after another's.
         results
+            .into_iter()
+            .map(|burst| burst.and_then(unstepped))
+            .collect()
+    }
+
+    /// The window of a burst that starts `stagger` from now.
+    fn window(&self, stagger: Duration) -> Window {
+        let config = &self.inner.config;
+        let now = Instant::now();
+        let length = config
+            .interval
+            .saturating_mul(config.samples.max(1).into())
+            .saturating_add(config.timeout);
+        Window {
+            opens: now.checked_add(stagger).unwrap_or(now),
+            closes: now.checked_add(length),
+        }
     }
 
     /// Queries one server with a burst of [`Config::samples`] exchanges, returning the
@@ -217,21 +247,24 @@ impl Client {
     /// - NTS key exchange errors: [`Error::Tls`], [`Error::KeProtocol`],
     ///   [`Error::KeServerError`], [`Error::KeServerWarning`], [`Error::KeBackoff`].
     pub async fn query(&self, server: &Server) -> Result<Sample, Error> {
-        filter(&self.query_burst(server).await?).ok_or(Error::NoResponse)
+        let burst = self
+            .query_burst(server, self.window(Duration::ZERO))
+            .await?;
+        filter(&unstepped(burst)?).ok_or(Error::NoResponse)
     }
 
     /// Every exchange of a burst that succeeded; at least one.
-    async fn query_burst(&self, server: &Server) -> Result<Vec<Sample>, Error> {
+    async fn query_burst(&self, server: &Server, window: Window) -> Result<Vec<Sample>, Error> {
         if server.kind != ServerKind::Nts {
             let addr = *resolve(server).await.first().ok_or(Error::Resolve)?;
-            return self.burst(server, &mut Link::Plain(addr)).await;
+            return self.burst(server, &mut Link::Plain(addr), window).await;
         }
         #[cfg(feature = "nts")]
         {
             let sessions = &self.inner.sessions;
             let session = sessions.take(server, &self.inner.config.nts).await?;
             let mut link = Link::Nts(Box::new(session));
-            let result = self.burst(server, &mut link).await;
+            let result = self.burst(server, &mut link, window).await;
             if let Link::Nts(session) = link {
                 sessions.put(server, *session);
             }
@@ -241,17 +274,25 @@ impl Client {
         Err(Error::NtsUnavailable)
     }
 
-    async fn burst(&self, server: &Server, link: &mut Link) -> Result<Vec<Sample>, Error> {
+    async fn burst(
+        &self,
+        server: &Server,
+        link: &mut Link,
+        window: Window,
+    ) -> Result<Vec<Sample>, Error> {
         let config = &self.inner.config;
+        sleep_until(window.opens).await;
         let start = Instant::now();
         let mut samples = Vec::new();
         let mut error = Error::NoResponse;
         for index in 0..u32::from(config.samples.max(1)) {
-            if let Some(due) = start.checked_add(config.interval.saturating_mul(index))
-                && due > Instant::now()
-            {
-                sleep_until(due).await;
+            let now = Instant::now();
+            let due = start.checked_add(config.interval.saturating_mul(index));
+            let due = due.unwrap_or(now).max(now);
+            if index > 0 && window.closes.is_some_and(|closes| due > closes) {
+                break;
             }
+            sleep_until(due).await;
             match self.exchange(server, link).await {
                 Ok(sample) => samples.push(sample),
                 Err(Error::Denied) => return Err(Error::Denied),
@@ -331,6 +372,17 @@ impl Client {
             ..sample
         })
     }
+}
+
+/// The exchanges of `burst` that no step of the system clock, or suspend of the machine, has
+/// followed: an offset from before a step is wrong after it.
+fn unstepped(mut burst: Vec<Sample>) -> Result<Vec<Sample>, Error> {
+    let now = Clocks::read();
+    burst.retain(|sample| !now.stepped_since(&sample.received, Duration::ZERO));
+    if burst.is_empty() {
+        return Err(Error::NoResponse);
+    }
+    Ok(burst)
 }
 
 /// The sources behind `servers`, selectable and trusted first: a pool's addresses up to [`POOL_SOURCES`],

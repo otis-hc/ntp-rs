@@ -9,7 +9,8 @@ use std::time::Duration;
 pub enum Error {
     /// A hostname resolved to no address.
     Resolve,
-    /// No valid response arrived before the timeout.
+    /// No valid response arrived before the timeout, or the system clock was stepped after
+    /// the last one.
     NoResponse,
     /// The server is not synchronized: leap indicator 3, stratum 16 or above, or an
     /// implausible header (RFC 5905 §8).

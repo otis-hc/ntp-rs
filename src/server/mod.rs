@@ -12,6 +12,8 @@ use crate::packet::{Header, MODE_CLIENT, VERSION};
 use reference::nanos;
 
 #[cfg(feature = "nts")]
+mod clients;
+#[cfg(feature = "nts")]
 mod cookies;
 #[cfg(feature = "nts")]
 mod ke;
@@ -146,11 +148,12 @@ impl TimeServer {
         response.extend(reference.respond(&header, received).encode());
         #[cfg(feature = "nts")]
         {
+            use crate::nts::push_authenticator;
             use nts::Protection;
 
-            let keys = &self.inner.cookies;
             let now = tokio::time::Instant::now();
-            let protection = nts::check(request, keys, now)?;
+            let protection = nts::check(request, &self.inner.cookies, now)?;
+            // Taken as late as possible: only its own encryption still delays the response.
             let header = reference.respond(&header, received);
             match protection {
                 Protection::Plain(uid) => {
@@ -163,13 +166,10 @@ impl TimeServer {
                     response.extend(nts::refuse(header).encode());
                     nts::echo(response, uid)?;
                 }
-                Protection::Authentic {
-                    uid,
-                    association,
-                    cookies,
-                } => {
+                Protection::Authentic { uid, s2c, cookies } => {
                     response.extend(header.encode());
-                    nts::protect(response, uid, &association, cookies, keys, now)?;
+                    nts::echo(response, uid)?;
+                    push_authenticator(response, &s2c, &cookies).ok()?;
                 }
             }
         }

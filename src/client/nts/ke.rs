@@ -13,7 +13,7 @@ use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme
 use tokio::io::{AsyncRead, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
-use tokio::time::sleep;
+use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
 use super::{MAX_COOKIE_LEN, NtsConfig, Session};
@@ -37,7 +37,7 @@ pub(super) async fn establish(server: &Server, config: &NtsConfig) -> Result<Ses
     let connector = TlsConnector::from(Arc::new(client_config(config)?));
 
     let tcp = connect(lookup(&server.host, server.port).await).await?;
-    let peer = tcp.peer_addr().map_err(|err| tls(&err))?.ip();
+    let mut addr = tcp.peer_addr().map_err(|err| tls(&err))?;
     tcp.set_nodelay(true).map_err(|err| tls(&err))?;
 
     let mut stream = connector
@@ -62,15 +62,17 @@ pub(super) async fn establish(server: &Server, config: &NtsConfig) -> Result<Ses
     // close_notify (RFC 8915 §4); the response is already complete.
     let _closed = stream.shutdown().await;
 
-    let host = response.server.unwrap_or_else(|| peer.to_string());
     let port = response.port.unwrap_or(NTP_PORT);
-    let addr = match host.parse::<IpAddr>() {
-        Ok(ip) => SocketAddr::new(ip, port),
-        Err(_) => *lookup(host.trim_end_matches('.'), port)
-            .await
-            .first()
-            .ok_or(Error::Resolve)?,
-    };
+    addr.set_port(port);
+    if let Some(host) = response.server {
+        addr = match host.parse::<IpAddr>() {
+            Ok(ip) => SocketAddr::new(ip, port),
+            Err(_) => *lookup(host.trim_end_matches('.'), port)
+                .await
+                .first()
+                .ok_or(Error::Resolve)?,
+        };
+    }
     Ok(Session::new(
         addr,
         response.aead,
@@ -80,26 +82,25 @@ pub(super) async fn establish(server: &Server, config: &NtsConfig) -> Result<Ses
     ))
 }
 
-/// Connects to the first of `addrs` to answer, starting one more attempt every
-/// [`ATTEMPT_DELAY`] (RFC 8305), so an address that never answers does not use up the
-/// time allowed for the key exchange.
+/// Connects to the first of `addrs` to answer, starting one more attempt once another fails
+/// or after [`ATTEMPT_DELAY`] (RFC 8305), so an address that never answers does not use up
+/// the time allowed for the key exchange.
 async fn connect(addrs: Vec<SocketAddr>) -> Result<TcpStream, Error> {
     let mut attempts = JoinSet::new();
-    for (index, addr) in (0u32..).zip(addrs) {
-        attempts.spawn(async move {
-            sleep(ATTEMPT_DELAY.saturating_mul(index)).await;
-            TcpStream::connect(addr).await
-        });
-    }
+    let mut addrs = addrs.into_iter().peekable();
     let mut error = Error::Resolve;
-    while let Some(attempt) = attempts.join_next().await {
-        match attempt {
-            Ok(Ok(tcp)) => return Ok(tcp),
-            Ok(Err(err)) => error = Error::Tls(err.to_string()),
-            Err(_) => {}
+    loop {
+        if let Some(addr) = addrs.next() {
+            attempts.spawn(TcpStream::connect(addr));
+        }
+        let patience = addrs.peek().map_or(Duration::MAX, |_| ATTEMPT_DELAY);
+        match timeout(patience, attempts.join_next()).await {
+            Ok(Some(Ok(Ok(tcp)))) => return Ok(tcp),
+            Ok(Some(Ok(Err(err)))) => error = Error::Tls(err.to_string()),
+            Ok(None) => return Err(error),
+            Ok(Some(Err(_))) | Err(_) => {}
         }
     }
-    Err(error)
 }
 
 fn client_config(config: &NtsConfig) -> Result<ClientConfig, Error> {

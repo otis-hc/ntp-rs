@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+use crate::clock::Clocks;
 use crate::error::Error;
 use crate::packet::{Header, LEAP_UNSYNCHRONIZED, MAX_STRATUM};
 use crate::time::{Leap, Offset, diff, log2_seconds, phi, short, to_nanos};
@@ -46,8 +47,8 @@ pub struct Sample {
     /// The server's reference ID: a reference clock code at stratum 1, otherwise an
     /// upstream server's IPv4 address or hash.
     pub reference_id: [u8; 4],
-    /// When the response arrived.
-    pub(crate) received: Instant,
+    /// The local clocks when the response arrived.
+    pub(crate) received: Clocks,
     /// The server's selection options.
     pub(crate) selection: Selection,
 }
@@ -65,7 +66,7 @@ impl Sample {
     /// sample's error from UTC, if the server is honest.
     #[must_use]
     pub fn root_distance(&self) -> Duration {
-        self.root_distance_at(self.received)
+        self.root_distance_at(self.received.at)
     }
 
     /// The root distance aged to `now` by the frequency tolerance.
@@ -79,7 +80,7 @@ impl Sample {
             .unwrap_or_default()
             .saturating_add(self.root_dispersion)
             .saturating_add(self.dispersion)
-            .saturating_add(phi(now.saturating_duration_since(self.received)))
+            .saturating_add(phi(now.saturating_duration_since(self.received.at)))
             .saturating_add(self.jitter)
     }
 
@@ -90,7 +91,7 @@ impl Sample {
         header: &Header,
         t1: u64,
         t4: u64,
-        received: Instant,
+        received: Clocks,
     ) -> Result<Self, Error> {
         check(header)?;
         let (t2, t3) = (header.receive, header.transmit);
@@ -160,20 +161,23 @@ fn check(header: &Header) -> Result<(), Error> {
     Ok(())
 }
 
-/// RFC 5905 §10 clock filter: keeps the lowest-delay sample, the one least disturbed by
-/// queuing. Its dispersion becomes the stages' dispersions, aged to its time and weighted
-/// by 2^-(i+1) in order of delay, normalized over the stages present; its jitter, the
-/// RMS spread of the others' offsets around it.
+/// RFC 5905 §10 clock filter: keeps the sample with the lowest [`bound`], so the one least
+/// disturbed by queuing, unless the clock may have drifted further since. Its dispersion
+/// becomes the stages' dispersions, aged to its time and weighted by 2^-(i+1) in that
+/// order, normalized over the stages present; its jitter, the RMS spread of the others'
+/// offsets around it.
 pub(crate) fn filter(samples: &[Sample]) -> Option<Sample> {
+    let newest = samples.iter().map(|sample| sample.received.at).max()?;
     let mut sorted: Vec<&Sample> = samples.iter().collect();
-    sorted.sort_by_key(|sample| sample.delay);
+    sorted.sort_by_key(|sample| bound(sample, newest));
     let (best, rest) = sorted.split_first()?;
     let (mut weighted, mut weights) = (0u128, 0u128);
     for (rank, sample) in (0u32..).zip(&sorted) {
         let weight = 1u128.wrapping_shl(32u32.saturating_sub(rank));
         let aged = sample.dispersion.saturating_add(phi(best
             .received
-            .saturating_duration_since(sample.received)));
+            .at
+            .saturating_duration_since(sample.received.at)));
         weighted = weighted.saturating_add(aged.as_nanos().saturating_mul(weight));
         weights = weights.saturating_add(weight);
     }
@@ -193,6 +197,17 @@ pub(crate) fn filter(samples: &[Sample]) -> Option<Sample> {
     })
 }
 
+/// How far the path and the drift of the local clock until `now` may have put off the
+/// offset of `sample`.
+fn bound(sample: &Sample, now: Instant) -> Duration {
+    let age = now.saturating_duration_since(sample.received.at);
+    sample
+        .delay
+        .checked_div(2)
+        .unwrap_or_default()
+        .saturating_add(phi(age))
+}
+
 /// A nonnegative nanosecond count as a duration; negative counts become zero.
 fn nanos(count: i128) -> Duration {
     Duration::from_nanos(u64::try_from(count).unwrap_or(if count < 0 { 0 } else { u64::MAX }))
@@ -205,9 +220,8 @@ mod tests {
     use std::net::SocketAddr;
     use std::time::Duration;
 
-    use tokio::time::Instant;
-
     use super::{Sample, Selection, filter};
+    use crate::clock::Clocks;
     use crate::error::Error;
     use crate::packet::Header;
     use crate::time::{Leap, Offset, timestamp};
@@ -247,7 +261,7 @@ mod tests {
             &server_header(t2, t3),
             t1,
             t4,
-            Instant::now(),
+            Clocks::read(),
         )
         .unwrap();
         assert!((i128::from(sample.offset.as_nanos()) - skew).abs() <= 1);
@@ -268,7 +282,7 @@ mod tests {
                 &header,
                 local,
                 local + 2,
-                Instant::now()
+                Clocks::read()
             ),
             Err(Error::Unsynchronized)
         );
@@ -280,13 +294,13 @@ mod tests {
         let reject = |edit: fn(&mut Header)| {
             let mut header = server_header(t, t);
             edit(&mut header);
-            Sample::new(String::new(), ADDR, &header, t, t, Instant::now()).unwrap_err()
+            Sample::new(String::new(), ADDR, &header, t, t, Clocks::read()).unwrap_err()
         };
         let kiss = |code: &[u8; 4]| {
             let mut header = server_header(t, t);
             header.stratum = 0;
             header.reference_id = *code;
-            Sample::new(String::new(), ADDR, &header, t, t, Instant::now()).unwrap_err()
+            Sample::new(String::new(), ADDR, &header, t, t, Clocks::read()).unwrap_err()
         };
         assert_eq!(kiss(b"RATE"), Error::RateLimited);
         assert_eq!(kiss(b"DENY"), Error::Denied);
@@ -311,7 +325,7 @@ mod tests {
     #[test]
     fn filter_keeps_the_fastest_exchange() {
         let base = rand::random_range(-1_000_000_i64..1_000_000);
-        let received = Instant::now();
+        let received = Clocks::read();
         let burst: Vec<Sample> = (0..4_i64)
             .map(|i| Sample {
                 server: String::new(),
@@ -336,5 +350,13 @@ mod tests {
         assert_eq!(best.jitter, Duration::from_nanos(6_480));
         // (8 × 15 + 4 × 30 + 2 × 45 + 60) / 15 µs
         assert_eq!(best.dispersion, Duration::from_micros(26));
+
+        // 64 s later, 15 µs/s of possible drift outweigh a delay 300 µs lower.
+        let fresh = Sample {
+            received: received.after(Duration::from_secs(64)),
+            ..burst.first().unwrap().clone()
+        };
+        let aged: Vec<Sample> = burst.into_iter().chain([fresh.clone()]).collect();
+        assert_eq!(filter(&aged).unwrap().offset, fresh.offset);
     }
 }

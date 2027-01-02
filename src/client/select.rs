@@ -8,6 +8,7 @@ use tokio::time::Instant;
 
 use crate::client::Config;
 use crate::client::sample::Sample;
+use crate::clock::Clocks;
 use crate::error::Error;
 use crate::time::{Leap, Offset};
 
@@ -80,8 +81,7 @@ pub(crate) fn combine_reporting(
             required: config.min_servers,
         });
     }
-    let at = Instant::now();
-    let wall = SystemTime::now();
+    let Clocks { wall, at } = Clocks::read();
     // RFC 5905 §11.2.1 `MAXDIST`: a wide interval agrees with anything, so it could
     // lend a majority to falsetickers.
     let max_distance = nanos(config.max_distance);
@@ -297,11 +297,10 @@ mod tests {
     use std::net::SocketAddr;
     use std::time::Duration;
 
-    use tokio::time::Instant;
-
     use super::{combine, intersection};
     use crate::client::Config;
     use crate::client::sample::{Sample, Selection};
+    use crate::clock::Clocks;
     use crate::error::Error;
     use crate::time::{Leap, Offset};
 
@@ -325,7 +324,7 @@ mod tests {
             stratum: 1,
             leap: Leap::None,
             reference_id: [0; 4],
-            received: Instant::now(),
+            received: Clocks::read(),
             selection: Selection::default(),
         }
     }

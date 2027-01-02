@@ -1,6 +1,6 @@
 [package]
 name = "ntp-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 readme = "README.md"
@@ -26,8 +26,8 @@ tokio-rustls = { version = "0.26", default-features = false, optional = true }
 webpki-roots = { version = "1", optional = true }
 zeroize = { version = "1", optional = true }
 # The `glomar` backend.
-glomar = { version = "0.7", default-features = false, features = ["std"], optional = true }
-glomar-rustls = { version = "0.7", optional = true }
+glomar = { version = "0.8", default-features = false, features = ["std"], optional = true }
+glomar-rustls = { version = "0.8", optional = true }
 # The `aws-lc-rs` backend.
 aws-lc-rs = { version = "1", optional = true }
 

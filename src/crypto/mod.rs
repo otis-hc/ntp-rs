@@ -15,51 +15,17 @@ use webpki_roots as _;
 #[cfg(not(any(feature = "glomar", feature = "aws-lc-rs")))]
 compile_error!("the `nts` feature needs a crypto backend: `glomar` or `aws-lc-rs`");
 
-use std::sync::LazyLock;
-
-use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
-use rustls::pki_types::{SignatureVerificationAlgorithm, alg_id};
 #[cfg(feature = "server")]
-use rustls::sign::SigningKey;
-use rustls::{NamedGroup, SignatureScheme};
+use rustls::{SignatureScheme, sign::SigningKey};
 
-pub(crate) use backend::SUPPORTED;
+/// The provider has no elliptic curves under 384 bits, which NIST deprecates and disallows
+/// after 2027 (<https://csrc.nist.gov/projects/crypto-transitions/timelines>). X25519 and
+/// P-256 remain as halves of the ML-KEM hybrids, which NIST allows.
+pub(crate) use backend::{SUPPORTED, tls_provider};
 
 use crate::error::Error;
 
-type Algorithm = &'static dyn SignatureVerificationAlgorithm;
-type Scheme = (SignatureScheme, &'static [Algorithm]);
-
-/// The backend's certificate and handshake signatures, without [`is_small_curve`]'s.
-static SIGNATURES: LazyLock<(Vec<Algorithm>, Vec<Scheme>)> = LazyLock::new(|| {
-    let WebPkiSupportedAlgorithms { all, mapping } =
-        backend::tls_provider().signature_verification_algorithms;
-    let chain = all.iter().copied().filter(|alg| !is_small_curve(*alg));
-    // TLS 1.3 uses only a scheme's first algorithm.
-    let handshake = mapping
-        .iter()
-        .copied()
-        .filter(|(_, algs)| algs.first().is_some_and(|alg| !is_small_curve(*alg)));
-    (chain.collect(), handshake.collect())
-});
-
-/// The backend's TLS provider without elliptic curves under 384 bits, which NIST deprecates
-/// and disallows after 2027 (<https://csrc.nist.gov/projects/crypto-transitions/timelines>).
-///
-/// X25519 and P-256 remain as halves of the ML-KEM hybrids, which NIST allows.
-pub(crate) fn tls_provider() -> CryptoProvider {
-    let mut provider = backend::tls_provider();
-    provider
-        .kx_groups
-        .retain(|group| !matches!(group.name(), NamedGroup::X25519 | NamedGroup::secp256r1));
-    provider.signature_verification_algorithms = WebPkiSupportedAlgorithms {
-        all: &SIGNATURES.0,
-        mapping: &SIGNATURES.1,
-    };
-    provider
-}
-
-/// Whether `key` is P-384, P-521 or RSA, which the curves [`tls_provider`] refuses are not.
+/// Whether `key` is P-384, P-521 or RSA, which the curves [`tls_provider`] leaves out are not.
 #[cfg(feature = "server")]
 pub(crate) fn is_strong_key(key: &dyn SigningKey) -> bool {
     let strong = [
@@ -68,10 +34,6 @@ pub(crate) fn is_strong_key(key: &dyn SigningKey) -> bool {
         SignatureScheme::RSA_PSS_SHA256,
     ];
     key.choose_scheme(&strong).is_some()
-}
-
-fn is_small_curve(alg: Algorithm) -> bool {
-    [alg_id::ECDSA_P256, alg_id::ED25519].contains(&alg.public_key_alg_id())
 }
 
 /// Tags are 16 bytes for every supported algorithm.
@@ -181,9 +143,10 @@ impl Key {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+    use rustls::pki_types::alg_id;
     use rustls::{NamedGroup, SignatureScheme};
 
-    use super::{Key, SUPPORTED, alg_id, tls_provider};
+    use super::{Key, SUPPORTED, tls_provider};
 
     #[test]
     fn tls_uses_no_curve_under_384_bits() {

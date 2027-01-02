@@ -1,15 +1,49 @@
 //! The `aws-lc-rs` backend. AWS-LC has no AES-SIV-CMAC, so only AES-128-GCM-SIV is offered:
 //! servers that support only the mandatory `AEAD_AES_SIV_CMAC_256` cannot be used.
 
+use std::sync::LazyLock;
+
 use aws_lc_rs::aead::{AES_128_GCM_SIV, Aad, LessSafeKey, Nonce, UnboundKey};
-use rustls::crypto::CryptoProvider;
+use rustls::crypto::aws_lc_rs::default_provider;
+use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
+use rustls::pki_types::{SignatureVerificationAlgorithm, alg_id};
+use rustls::{NamedGroup, SignatureScheme};
 
 use super::Aead;
 
 pub(crate) const SUPPORTED: &[Aead] = &[Aead::AesGcmSiv128];
 
+type Algorithm = &'static dyn SignatureVerificationAlgorithm;
+type Scheme = (SignatureScheme, &'static [Algorithm]);
+
+/// The backend's certificate and handshake signatures, without [`is_small_curve`]'s.
+static SIGNATURES: LazyLock<(Vec<Algorithm>, Vec<Scheme>)> = LazyLock::new(|| {
+    let WebPkiSupportedAlgorithms { all, mapping } =
+        default_provider().signature_verification_algorithms;
+    let chain = all.iter().copied().filter(|alg| !is_small_curve(*alg));
+    // TLS 1.3 uses only a scheme's first algorithm.
+    let handshake = mapping
+        .iter()
+        .copied()
+        .filter(|(_, algs)| algs.first().is_some_and(|alg| !is_small_curve(*alg)));
+    (chain.collect(), handshake.collect())
+});
+
+/// The default provider without the curves that [`super::tls_provider`] leaves out.
 pub(crate) fn tls_provider() -> CryptoProvider {
-    rustls::crypto::aws_lc_rs::default_provider()
+    let mut provider = default_provider();
+    provider
+        .kx_groups
+        .retain(|group| !matches!(group.name(), NamedGroup::X25519 | NamedGroup::secp256r1));
+    provider.signature_verification_algorithms = WebPkiSupportedAlgorithms {
+        all: &SIGNATURES.0,
+        mapping: &SIGNATURES.1,
+    };
+    provider
+}
+
+fn is_small_curve(alg: Algorithm) -> bool {
+    [alg_id::ECDSA_P256, alg_id::ED25519].contains(&alg.public_key_alg_id())
 }
 
 pub(crate) struct Key(LessSafeKey);

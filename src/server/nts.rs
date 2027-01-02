@@ -2,11 +2,11 @@
 
 use tokio::time::Instant;
 
-use super::cookies::{Association, CookieKeys};
+use super::cookies::CookieKeys;
 use crate::crypto::{Aead, Key};
 use crate::nts::{
     AUTHENTICATOR, COOKIE, COOKIE_PLACEHOLDER, MAX_COOKIES, UID_LEN, UNIQUE_IDENTIFIER,
-    authenticator_len, authenticator_parts, open_authenticator, push_authenticator,
+    authenticator_len, authenticator_parts, open_authenticator,
 };
 use crate::packet::{HEADER_LEN, Header, extensions, leading_extensions, push_extension};
 
@@ -16,11 +16,11 @@ pub(super) enum Protection<'a> {
     Plain(Option<&'a [u8]>),
     /// NTS, but the cookie or the authenticator is not valid.
     Refused(&'a [u8]),
-    /// Authentic, and entitled to `cookies` new cookies.
+    /// Authentic: the key for the response, and the fields with new cookies to encrypt.
     Authentic {
         uid: &'a [u8],
-        association: Association,
-        cookies: usize,
+        s2c: Box<Key>,
+        cookies: Vec<u8>,
     },
 }
 
@@ -79,10 +79,15 @@ pub(super) fn check<'a>(
         .chain(&encrypted)
         .filter(|field| field.kind == COOKIE_PLACEHOLDER && field.value.len() == cookie.len())
         .count();
+    let count = placeholders.saturating_add(1).min(MAX_COOKIES);
+    let mut cookies = Vec::with_capacity(count.saturating_mul(cookie.len().saturating_add(4)));
+    for cookie in keys.issue(&association, count, now).ok()? {
+        push_extension(&mut cookies, COOKIE, &cookie)?;
+    }
     Some(Protection::Authentic {
         uid,
-        association,
-        cookies: placeholders.saturating_add(1).min(MAX_COOKIES),
+        s2c: Key::new(association.aead, &association.s2c).ok()?.into(),
+        cookies,
     })
 }
 
@@ -103,25 +108,7 @@ pub(super) const fn refuse(header: Header) -> Header {
     }
 }
 
-/// Appends the unique identifier and, encrypted, new cookies, then authenticates `response`.
-pub(super) fn protect(
-    response: &mut Vec<u8>,
-    uid: &[u8],
-    association: &Association,
-    cookies: usize,
-    keys: &CookieKeys,
-    now: Instant,
-) -> Option<()> {
-    push_extension(response, UNIQUE_IDENTIFIER, uid)?;
-    let mut plaintext = Vec::new();
-    for cookie in keys.issue(association, cookies, now).ok()? {
-        push_extension(&mut plaintext, COOKIE, &cookie)?;
-    }
-    let s2c = Key::new(association.aead, &association.s2c).ok()?;
-    push_authenticator(response, &s2c, &plaintext).ok()
-}
-
-/// Echoes the unique identifier in a response that is not authenticated.
+/// Echoes the unique identifier.
 pub(super) fn echo(response: &mut Vec<u8>, uid: &[u8]) -> Option<()> {
     push_extension(response, UNIQUE_IDENTIFIER, uid)
 }

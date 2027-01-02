@@ -19,6 +19,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_rustls::TlsAcceptor;
 
+use super::clients::Clients;
 use super::cookies::Association;
 use super::{ERROR_PAUSE, TimeServer};
 use crate::crypto::{self, Aead};
@@ -47,6 +48,7 @@ const INTERNAL_SERVER_ERROR: u16 = 2;
 /// [`TimeServer`] in the same process recognizes them.
 ///
 /// - TLS 1.3 only, without resumption or early data.
+/// - Up to 512 key exchanges at once, 16 of them per IPv4 address or IPv6 /48.
 /// - Clones are cheap and share the certificate.
 ///
 /// # Example
@@ -71,6 +73,7 @@ pub struct KeServer {
     time: TimeServer,
     tls: Arc<RwLock<Arc<ServerConfig>>>,
     slots: Arc<Semaphore>,
+    clients: Arc<Clients>,
     ntp_port: u16,
 }
 
@@ -101,6 +104,7 @@ impl KeServer {
             time: time.clone(),
             tls: Arc::new(RwLock::new(Arc::new(tls))),
             slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            clients: Arc::default(),
             ntp_port: NTP_PORT,
         })
     }
@@ -161,12 +165,15 @@ impl KeServer {
             let accepted = listener.accept().await;
             while connections.try_join_next().is_some() {}
             match accepted {
-                Ok((tcp, _)) => {
+                Ok((tcp, client)) => {
+                    let Some(admission) = self.clients.admit(client.ip()) else {
+                        continue; // Closes the connection.
+                    };
                     let slot = Arc::clone(&self.slots).acquire_owned().await;
                     let server = self.clone();
                     connections.spawn(async move {
                         server.exchange(tcp).await;
-                        drop(slot);
+                        drop((slot, admission));
                     });
                 }
                 // Some systems report that a client gave up while it was waiting.
@@ -351,12 +358,13 @@ mod tests {
 
     use std::net::SocketAddr;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use rustls::pki_types::{CertificateDer, ServerName};
     use rustls::{ClientConfig, RootCertStore};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{TcpListener, TcpStream};
-    use tokio::time::Instant;
+    use tokio::time::{Instant, timeout};
     use tokio_rustls::{TlsConnector, client::TlsStream};
     use zeroize::Zeroizing;
 
@@ -458,6 +466,25 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(server.clone().serve(listener));
         (server, addr)
+    }
+
+    #[tokio::test]
+    async fn caps_the_connections_of_one_client() {
+        let (_server, addr) = start().await;
+        let open = async || TcpStream::connect(addr).await.unwrap();
+        let mut idle = Vec::new();
+        for _ in 0..16 {
+            idle.push(open().await);
+        }
+        // One too many is closed at once.
+        let closed = timeout(Duration::from_secs(2), open().await.read_u8()).await;
+        assert!(closed.unwrap().is_err());
+
+        // Another gets its place.
+        drop(idle.pop());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let waits = timeout(Duration::from_millis(200), open().await.read_u8()).await;
+        assert!(waits.is_err(), "{waits:?}");
     }
 
     async fn connect(addr: SocketAddr, alpn: &[&[u8]]) -> TlsStream<TcpStream> {

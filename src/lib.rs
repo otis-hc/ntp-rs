@@ -12,7 +12,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! ntp-rs = "0.1"
+//! ntp-rs = "0.2"
 //! tokio = { version = "1", features = ["macros", "rt"] }
 //! ```
 //!
@@ -109,7 +109,7 @@
 //! | Query | All servers concurrently, a burst each | — | — |
 //! | Burst | [`Config::samples`] exchanges, [`Config::interval`] apart | 4, 2 s | RFC 5905 §13 |
 //! | Check | Packet sanity tests, Kiss-o'-Death codes | — | RFC 5905 §8, §7.4 |
-//! | Clock filter | Each server keeps its lowest-delay exchange | — | RFC 5905 §10 |
+//! | Clock filter | Each server keeps the exchange with the smallest half delay plus 15 µs per second of age | — | RFC 5905 §10 |
 //! | Eligibility | Root distance over [`Config::max_distance`] is dropped | 1 s | RFC 5905 `MAXDIST` |
 //! | Selection | Intersection algorithm drops falsetickers | — | RFC 5905 §11.2.1 |
 //! | Quorum | Fewer than [`Config::min_servers`] survivors is an error | 3 | — |
@@ -119,6 +119,10 @@
 //!   [`Config::stratum_weight`] (1 ms) per stratum above the lowest (chrony `stratumweight`).
 //! - **One vote per address:** however many names or pools lead to it.
 //! - **Leap second:** reported only when a majority of survivors announce it.
+//! - **Duration:** about 8 s, at most 15 s. A slow server gets fewer exchanges instead of
+//!   holding up the others.
+//! - **Clock steps:** exchanges from before a step of the system clock, or a suspend, during
+//!   the measurement are dropped.
 //! - **Path asymmetry:** no NTP client can measure it. [`Sample::root_distance`] bounds it.
 //!
 //! # Long-running use
@@ -222,15 +226,19 @@
 //! - **Cookie keys:** replaced daily, and accepted for three days (RFC 8915 §6). They are kept
 //!   in memory only: after a restart, clients get a NAK and run a new key exchange.
 //!   Expired ones are erased with the next cookie issued.
-//! - A [`KeServer`] and its clones handle up to 512 concurrent key exchanges.
-//!   Each exchange gets five seconds for the handshake and request, then five for the response.
+//! - **Transmit time:** taken after an NTS request is checked and its new cookies are made. Only
+//!   the encryption of the response comes after it.
+//! - **Key exchanges:** up to 512 at once for a [`KeServer`] and its clones, 16 of them per IPv4
+//!   address or IPv6 /48. Further connections from there are closed.
+//! - **Key exchange timeouts:** five seconds for the handshake and request, then five for the
+//!   response.
 //!
 //! ## Not supported
 //!
 //! - Rate limiting (`RATE` Kiss-o'-Death) and access lists: use a firewall.
-//! - A limit of key exchanges per client: about 100 idle connections per second hold all 512
-//!   slots, which delays other key exchanges, but not NTP. On a public server, limit the
-//!   connections per address to port 4460 with a firewall.
+//! - Protection from distributed floods of key exchanges: idle connections from 32 addresses
+//!   can hold all 512 slots, which delays other key exchanges, but not NTP.
+//! - Key exchanges behind a TCP proxy at a high rate: all clients share the proxy's limit of 16.
 //! - Cookies shared between processes or hosts: the [`KeServer`] and its [`TimeServer`] are
 //!   in the same process.
 //! - Symmetric keys, symmetric and broadcast modes, interleaved mode and `NTPv5`.
@@ -318,6 +326,8 @@ compile_error!("enable the `client` or `server` feature, or both");
 
 #[cfg(feature = "client")]
 mod client;
+#[cfg(feature = "client")]
+mod clock;
 #[cfg(feature = "nts")]
 mod crypto;
 mod error;

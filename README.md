@@ -28,13 +28,14 @@ It measures the clock. Setting it is left to the caller.
 - **Chrony options:** `prefer`, `noselect`, `trust`, `minstratum`,
   `maxdelay` per server.
 - **Server:** NTP and NTS, for the system clock or for the time the
-  client measures. UDP replies never exceed the request size.
+  client measures. UDP replies never exceed the request size, and
+  key exchanges are limited per client.
 
 ## Install
 
 ```toml
 [dependencies]
-ntp-rs = "0.1"
+ntp-rs = "0.2"
 tokio = { version = "1", features = ["macros", "rt"] }
 ```
 

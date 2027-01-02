@@ -3,7 +3,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -12,14 +12,12 @@ use crate::client::Client;
 use crate::client::sample::{Sample, filter};
 use crate::client::select::{Measurement, combine_reporting};
 use crate::client::servers::{Server, ServerKind, lookup};
+use crate::clock::Clocks;
 use crate::error::Error;
-use crate::time::{Offset, unix_nanos};
+use crate::time::Offset;
 
-/// The slewing rate limit of Linux's `adjtime`: how fast the wall clock may drift from a
-/// monotonic clock that is not slewed with it, as on macOS.
-const MAX_SLEW_PER_SEC: Duration = Duration::from_micros(500);
-/// Leeway for the clocks being read a moment apart.
-const CLOCK_LEEWAY: Duration = Duration::from_millis(1);
+/// A server and the addresses it resolved to, after its place in the list.
+type Resolved = (usize, Server, Vec<Option<SocketAddr>>);
 
 /// Settings for [`Sources`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,13 +93,15 @@ impl Source {
 /// A source that answers badly [`SourcesConfig::max_strikes`] times in a row is banned
 /// for [`SourcesConfig::ban`]. A `DENY` or `RSTR` Kiss-o'-Death triggers an immediate ban.
 /// Before each measurement, the best spares fill vacancies. Once the spares run out,
-/// a fresh lookup supplies new pool members.
+/// a fresh lookup supplies new pool members. It runs alongside the measurement, for the
+/// next one, unless fewer than [`Config::min_servers`](crate::Config::min_servers) are left.
 ///
 /// A measurement that no source answers is blamed on the local network: nobody is
 /// struck.
 ///
 /// Each source keeps its last [`SourcesConfig::history`] exchanges, and the RFC 5905
-/// clock filter picks its lowest-delay one, old or new, aged by the frequency tolerance.
+/// clock filter picks the one with the smallest possible error: half its delay, plus 15 µs
+/// per second of age for the drift of the local clock since.
 /// A source that misses a measurement still takes part with its history. Those offsets
 /// are relative to the system clock, so after correcting the clock, report it with
 /// [`Sources::clock_adjusted`]. A step that goes unreported is noticed against the
@@ -138,8 +138,8 @@ pub struct Sources {
     servers: Vec<Server>,
     config: SourcesConfig,
     known: Vec<Source>,
-    /// The wall and monotonic clocks at the last measurement, to notice steps.
-    clock: Option<(SystemTime, Instant)>,
+    /// The clocks at the last measurement, to notice steps.
+    clock: Option<Clocks>,
     /// The corrections reported since.
     adjusted: Duration,
 }
@@ -194,7 +194,7 @@ impl Sources {
         let now = Instant::now();
         self.known
             .retain(|source| !matches!(source.state, SourceState::Banned(until) if until <= now));
-        self.refill().await;
+        let lookups = self.refill().await;
 
         let active: Vec<usize> = (0..self.known.len())
             .filter(|&index| self.state(index) == Some(SourceState::Active))
@@ -205,6 +205,9 @@ impl Sources {
             .map(|source| (source.server.clone(), source.addr))
             .collect();
         let bursts = self.client.gather(queries).await;
+        self.add(lookups.join_all().await);
+        // The clock may have been stepped meanwhile.
+        self.check_clock();
         let answered = bursts.iter().any(Result::is_ok);
         let keep = self.config.history.max(1);
         let filtered: Vec<Option<Sample>> = active
@@ -273,26 +276,15 @@ impl Sources {
     /// Drops every history if the wall clock moved against the monotonic one by more
     /// than the corrections reported allow: a step nobody reported.
     fn check_clock(&mut self) {
-        let (wall, now) = (SystemTime::now(), Instant::now());
-        if let Some((last_wall, last_now)) = self.clock {
-            let elapsed = now.saturating_duration_since(last_now);
-            let wall_elapsed = unix_nanos(wall).saturating_sub(unix_nanos(last_wall));
-            let jump = wall_elapsed
-                .saturating_sub(i128::try_from(elapsed.as_nanos()).unwrap_or(i128::MAX))
-                .unsigned_abs();
-            let slew = MAX_SLEW_PER_SEC
-                .saturating_mul(u32::try_from(elapsed.as_secs()).unwrap_or(u32::MAX));
-            let allowed = self
-                .adjusted
-                .saturating_add(slew)
-                .saturating_add(CLOCK_LEEWAY);
-            if jump > allowed.as_nanos() {
-                self.known
-                    .iter_mut()
-                    .for_each(|source| source.history.clear());
-            }
+        let now = Clocks::read();
+        if let Some(last) = self.clock
+            && now.stepped_since(&last, self.adjusted)
+        {
+            self.known
+                .iter_mut()
+                .for_each(|source| source.history.clear());
         }
-        self.clock = Some((wall, now));
+        self.clock = Some(now);
         self.adjusted = Duration::ZERO;
     }
 
@@ -305,13 +297,21 @@ impl Sources {
     }
 
     /// Promotes spares, then looks for new sources once they run out. With no source
-    /// active, as at first, every spare is promoted, to be probed.
-    async fn refill(&mut self) {
+    /// active, as at first, every spare is promoted, to be probed. Returns the lookups that
+    /// a measurement need not wait for.
+    async fn refill(&mut self) -> JoinSet<Resolved> {
         self.promote();
-        if self.count(SourceState::Active) < self.config.max_sources {
-            self.discover().await;
-            self.promote();
+        let active = self.count(SourceState::Active);
+        if active >= self.config.max_sources {
+            return JoinSet::new();
         }
+        let lookups = self.discover();
+        if active >= self.client.config().min_servers.max(1) {
+            return lookups;
+        }
+        self.add(lookups.join_all().await);
+        self.promote();
+        JoinSet::new()
     }
 
     fn promote(&mut self) {
@@ -358,10 +358,8 @@ impl Sources {
         indices
     }
 
-    /// Adds the sources the servers name that are not known yet: every address of a
-    /// pool, and for any other server with no usable source, its first new address, or
-    /// for NTS its name.
-    async fn discover(&mut self) {
+    /// Starts to look up the pools, and any other server with no usable source.
+    fn discover(&self) -> JoinSet<Resolved> {
         let usable = |server: &Server| {
             self.known.iter().any(|source| {
                 source.server == *server && !matches!(source.state, SourceState::Banned(_))
@@ -383,7 +381,12 @@ impl Sources {
                 (index, server, addrs)
             });
         }
-        let mut resolved = lookups.join_all().await;
+        lookups
+    }
+
+    /// Adds the sources that are not known yet as spares: every address of a pool, and for
+    /// any other server its first new address, or for NTS its name.
+    fn add(&mut self, mut resolved: Vec<Resolved>) {
         resolved
             .sort_unstable_by_key(|(index, server, _)| (server.noselect, !server.trust, *index));
 
@@ -614,9 +617,18 @@ mod tests {
         assert_eq!(offsets(&sources), shifted);
 
         // Simulate the reported step without changing the host clock.
-        let (wall, at) = sources.clock.unwrap();
-        sources.clock = Some((Offset::from_nanos(-by).apply(wall).unwrap(), at));
+        let mut clock = sources.clock.unwrap();
+        clock.wall = Offset::from_nanos(-by).apply(clock.wall).unwrap();
+        sources.clock = Some(clock);
         sources.check_clock();
         assert_eq!(offsets(&sources), shifted);
+
+        // The same step again, which nobody reports.
+        clock.wall = Offset::from_nanos(-by - by.signum() * 10_000_000)
+            .apply(clock.wall)
+            .unwrap();
+        sources.clock = Some(clock);
+        sources.check_clock();
+        assert!(offsets(&sources).iter().all(Vec::is_empty));
     }
 }

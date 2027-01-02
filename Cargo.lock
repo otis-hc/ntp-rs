@@ -139,9 +139,9 @@ dependencies = [
 
 [[package]]
 name = "glomar"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9bdc124dbd7c6910fb0aaa343cbd21204f33960e8d7467faa28498c9c6f2102"
+checksum = "de4407d1eeec92f1febd87b4b7a26905054ceabf460095bdbafcbfc7c66a313e"
 dependencies = [
  "cpu-dispatch",
  "getrandom 0.4.4",
@@ -149,9 +149,9 @@ dependencies = [
 
 [[package]]
 name = "glomar-rustls"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de203e95420622e59071a502e5c47fca65ca3580d4dc90eeed356f63b4c447cb"
+checksum = "667bdb4e84198894816d6460cd125da2ccc917fb3973749954a0a162058c9b4d"
 dependencies = [
  "glomar",
  "rustls",
@@ -209,7 +209,7 @@ dependencies = [
 
 [[package]]
 name = "ntp-rs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
  "getrandom 0.4.4",
