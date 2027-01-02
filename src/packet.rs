@@ -33,6 +33,7 @@ pub(crate) struct Header {
 impl Header {
     /// A client request revealing nothing but a random transmit timestamp
     /// (draft-ietf-ntp-data-minimization-04 §3).
+    #[cfg(feature = "client")]
     pub(crate) fn client(transmit: u64) -> Self {
         Self {
             version: VERSION,
@@ -92,6 +93,7 @@ impl Header {
     }
 
     /// The kiss code of a Kiss-o'-Death packet (RFC 5905 §7.4).
+    #[cfg(feature = "client")]
     pub(crate) fn kiss_code(&self) -> Option<[u8; 4]> {
         (self.stratum == 0).then_some(self.reference_id)
     }
@@ -117,29 +119,40 @@ pub(crate) struct Extension<'a> {
     pub(crate) start: usize,
 }
 
-#[cfg(feature = "nts")]
 /// The extension fields in `data`, or `None` if they do not tile it exactly.
+#[cfg(feature = "nts")]
+pub(crate) fn extensions(data: &[u8]) -> Option<Vec<Extension<'_>>> {
+    let (fields, rest) = leading_extensions(data);
+    rest.is_empty().then_some(fields)
+}
+
+/// The extension fields `data` starts with, and what follows them: the MAC of a symmetric
+/// key, or garbage.
 ///
 /// Lengths below the RFC 7822 minimum are allowed: encrypted fields may be shorter
 /// (RFC 8915 §5.6).
-pub(crate) fn extensions(data: &[u8]) -> Option<Vec<Extension<'_>>> {
+#[cfg(feature = "nts")]
+pub(crate) fn leading_extensions(data: &[u8]) -> (Vec<Extension<'_>>, &[u8]) {
     let mut fields = Vec::new();
-    let mut start = 0;
-    while let Some(rest) = data.get(start..).filter(|rest| !rest.is_empty()) {
-        let (head, _) = rest.split_first_chunk::<4>()?;
-        let [k0, k1, l0, l1] = *head;
+    let mut start = 0usize;
+    let mut rest = data;
+    while let Some((&[k0, k1, l0, l1], _)) = rest.split_first_chunk::<4>() {
         let len = usize::from(u16::from_be_bytes([l0, l1]));
-        if len < 4 || !len.is_multiple_of(4) {
-            return None;
-        }
+        let Some((field, after)) = rest.split_at_checked(len) else {
+            break;
+        };
+        let Some(value) = field.get(4..).filter(|_| len.is_multiple_of(4)) else {
+            break;
+        };
         fields.push(Extension {
             kind: u16::from_be_bytes([k0, k1]),
-            value: rest.get(4..len)?,
+            value,
             start,
         });
-        start = start.checked_add(len)?;
+        start = start.saturating_add(len);
+        rest = after;
     }
-    Some(fields)
+    (fields, rest)
 }
 
 #[cfg(feature = "nts")]

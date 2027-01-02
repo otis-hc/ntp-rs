@@ -8,18 +8,24 @@ use std::time::Duration;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, sleep_until};
 
-use crate::error::Error;
 #[cfg(feature = "nts")]
-use crate::nts::{NtsConfig, Session, Sessions, Verdict};
+use crate::client::nts::{NtsConfig, Session, Sessions, Verdict};
+use crate::client::sample::{Sample, Selection, filter};
+use crate::client::select::{Measurement, combine};
+use crate::client::servers::{POOL_SOURCES, Server, ServerKind, lookup};
+use crate::error::Error;
+#[cfg(target_os = "linux")]
+use crate::kernel;
 use crate::packet::Header;
 use crate::random;
-use crate::sample::{Sample, Selection, filter};
-use crate::select::{Measurement, combine};
-use crate::servers::{self, POOL_SOURCES, Server, ServerKind, lookup};
 use transport::exchange;
 
-#[cfg(target_os = "linux")]
-mod kernel;
+#[cfg(feature = "nts")]
+pub(crate) mod nts;
+pub(crate) mod sample;
+pub(crate) mod select;
+pub mod servers;
+pub(crate) mod sources;
 mod transport;
 
 /// Configuration for [`Client`].

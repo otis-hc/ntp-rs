@@ -7,9 +7,9 @@ use std::time::{Duration, SystemTime};
 use tokio::time::Instant;
 
 use crate::client::Config;
+use crate::client::sample::Sample;
 use crate::error::Error;
-use crate::sample::{Leap, Sample};
-use crate::time::Offset;
+use crate::time::{Leap, Offset};
 
 /// Weights are `WEIGHT_SCALE / root distance in ns`. Root distances are at least 2.5 ms,
 /// so weights stay under 2^39 and `weight * offset` under 2^102.
@@ -48,8 +48,8 @@ pub struct Measurement {
     /// root distance.
     pub unused: Vec<Sample>,
     /// The corrected time at `at`.
-    time: SystemTime,
-    at: Instant,
+    pub(crate) time: SystemTime,
+    pub(crate) at: Instant,
 }
 
 impl Measurement {
@@ -301,9 +301,9 @@ mod tests {
 
     use super::{combine, intersection};
     use crate::client::Config;
+    use crate::client::sample::{Sample, Selection};
     use crate::error::Error;
-    use crate::sample::{Leap, Sample, Selection};
-    use crate::time::Offset;
+    use crate::time::{Leap, Offset};
 
     fn config(min_servers: usize) -> Config {
         Config {

@@ -8,28 +8,14 @@ use tokio::time::Instant;
 
 use crate::error::Error;
 use crate::packet::{Header, LEAP_UNSYNCHRONIZED, MAX_STRATUM};
-use crate::time::{Offset, diff, log2_seconds, short, to_nanos};
+use crate::time::{Leap, Offset, diff, log2_seconds, phi, short, to_nanos};
 
-/// RFC 5905 §7.2 `PHI`: the assumed worst-case frequency error, 15 ppm.
-const PHI_PER_MILLION: u32 = 15;
 /// RFC 5905 §7.2 `MINDISP`: the floor of a root distance's delay term.
 const MIN_DISPERSION: Duration = Duration::from_millis(5);
 /// RFC 5905 §7.2 `MAXDISP`.
 const MAX_DISPERSION: Duration = Duration::from_secs(16);
 /// The local timestamp resolution, 2^-20 s: what userspace timestamping can resolve.
 pub(crate) const LOCAL_PRECISION: Duration = Duration::from_nanos(954);
-
-/// A leap second announced for the end of the current UTC day (RFC 5905 §7.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum Leap {
-    /// No leap second.
-    #[default]
-    None,
-    /// The last minute of the day has 61 seconds.
-    Insert,
-    /// The last minute of the day has 59 seconds.
-    Delete,
-}
 
 /// One server's time, filtered over a burst of exchanges.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,14 +193,6 @@ pub(crate) fn filter(samples: &[Sample]) -> Option<Sample> {
     })
 }
 
-/// The frequency tolerance's contribution over `elapsed`.
-fn phi(elapsed: Duration) -> Duration {
-    elapsed
-        .saturating_mul(PHI_PER_MILLION)
-        .checked_div(1_000_000)
-        .unwrap_or_default()
-}
-
 /// A nonnegative nanosecond count as a duration; negative counts become zero.
 fn nanos(count: i128) -> Duration {
     Duration::from_nanos(u64::try_from(count).unwrap_or(if count < 0 { 0 } else { u64::MAX }))
@@ -229,10 +207,10 @@ mod tests {
 
     use tokio::time::Instant;
 
-    use super::{Leap, Sample, Selection, filter};
+    use super::{Sample, Selection, filter};
     use crate::error::Error;
     use crate::packet::Header;
-    use crate::time::{Offset, timestamp};
+    use crate::time::{Leap, Offset, timestamp};
 
     const ADDR: SocketAddr =
         SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 123);

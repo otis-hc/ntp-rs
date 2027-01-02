@@ -7,8 +7,8 @@
 use std::time::Duration;
 
 use super::{Client, Config, sources};
+use crate::client::servers::Server;
 use crate::error::Error;
-use crate::servers::Server;
 use crate::test_fixtures::serve_ntp;
 
 fn config() -> Config {
@@ -114,7 +114,7 @@ async fn pools_expand_and_addresses_count_once() {
 async fn nts_end_to_end() {
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use crate::nts::NtsConfig;
+    use crate::client::nts::NtsConfig;
     use crate::test_fixtures::serve_nts;
 
     let skew = random_skew();

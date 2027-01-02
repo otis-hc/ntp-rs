@@ -4,7 +4,7 @@
 [![MSRV](https://img.shields.io/badge/MSRV-1.95-blue)](https://tee-git.com/hacer-bark/ntp-rs/blob/main/Cargo.toml)
 [![License: 0BSD](https://img.shields.io/badge/license-0BSD-blue)](https://tee-git.com/hacer-bark/ntp-rs/blob/main/LICENSE)
 
-A Rust client for [NTP](https://www.rfc-editor.org/rfc/rfc5905) and
+A Rust client and server for [NTP](https://www.rfc-editor.org/rfc/rfc5905) and
 [NTS](https://www.rfc-editor.org/rfc/rfc8915) on `tokio`: precise time
 from several servers, authenticated with Network Time Security.
 
@@ -17,8 +17,8 @@ It measures the clock. Setting it is left to the caller.
 - **Accuracy:** kernel send and receive timestamps on Linux
   (`SO_TIMESTAMPING`), lowest-delay exchange of each burst.
 - **NTS:** TLS 1.3 key exchange, `AEAD_AES_SIV_CMAC_256` and
-  `AEAD_AES_128_GCM_SIV`, single-use cookies. No elliptic curves
-  under 384 bits, which
+  `AEAD_AES_128_GCM_SIV`, single-use client cookies. Outside ML-KEM
+  hybrids, key exchange rejects elliptic curves under 384 bits, which
   [NIST disallows after 2027](https://csrc.nist.gov/projects/crypto-transitions/timelines).
 - **Privacy:** data-minimized requests from a fresh random port.
 - **Pools:** NTP Pool zones expand to their addresses and combine
@@ -27,6 +27,8 @@ It measures the clock. Setting it is left to the caller.
   with spares or fresh pool members.
 - **Chrony options:** `prefer`, `noselect`, `trust`, `minstratum`,
   `maxdelay` per server.
+- **Server:** NTP and NTS, for the system clock or for the time the
+  client measures. UDP replies never exceed the request size.
 
 ## Install
 
@@ -52,14 +54,47 @@ async fn main() -> Result<(), ntp_rs::Error> {
 
 `cargo run --example measure` also queries each built-in server.
 
+### Server
+
+Enable `server` alongside the default features. This example assumes
+a GPS receiver disciplines the system clock. Supply your certificate
+chain and private key in PEM format.
+
+```rust
+use ntp_rs::{KeServer, Reference, TimeServer};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let server = TimeServer::new(Reference::system(1, *b"GPS\0"));
+    let chain = std::fs::read("fullchain.pem")?;
+    let key = std::fs::read("privkey.pem")?;
+    let ke = KeServer::new(&server, &chain, &key)?;
+    tokio::try_join!(
+        server.listen("0.0.0.0:123".parse()?),
+        ke.listen("0.0.0.0:4460".parse()?),
+    )?;
+    Ok(())
+}
+```
+
+From a checkout, `cargo run --features server --example server`
+serves the client's measurements on `127.0.0.1:1123` without
+setting the system clock.
+
 ## Feature flags
 
-| Feature | Default | NTS backend |
+| Feature | Default | Effect |
 |---|---|---|
-| `glomar` | yes | [glomar](https://docs.rs/glomar), both AEADs |
-| `aws-lc-rs` | no | [aws-lc-rs](https://docs.rs/aws-lc-rs), GCM-SIV only |
+| `client` | yes | The client |
+| `server` | no | The server |
+| `glomar` | yes | NTS with [glomar](https://docs.rs/glomar), both AEADs |
+| `aws-lc-rs` | no | NTS with [aws-lc-rs](https://docs.rs/aws-lc-rs), GCM-SIV only |
 
-Without either, only plain NTP is available.
+At least one of `client` and `server` is needed. Without a backend,
+only plain NTP is available. For a plain server, use
+`default-features = false, features = ["server"]`. For an NTS
+server, prefer `glomar`. The `aws-lc-rs` backend takes precedence
+when both are enabled and lacks the mandatory SIV-CMAC algorithm.
 
 ## Docs
 

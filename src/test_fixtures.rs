@@ -10,8 +10,8 @@ use std::time::{Duration, SystemTime};
 
 use tokio::net::UdpSocket;
 
+use crate::client::servers::Server;
 use crate::packet::{Header, MODE_SERVER};
-use crate::servers::Server;
 use crate::time::{timestamp, unix_nanos};
 
 /// A stratum 1 answer to `request` from a clock `skew_nanos` ahead of the local one.
@@ -78,20 +78,21 @@ mod nts {
     use std::sync::{Arc, Mutex};
 
     use rustls::ServerConfig;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use rustls::pki_types::pem::PemObject as _;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{TcpListener, UdpSocket};
     use tokio_rustls::TlsAcceptor;
 
     use super::answer;
+    use crate::client::nts::Session;
+    use crate::client::servers::Server;
     use crate::crypto::{Aead, Key, SUPPORTED, tls_provider};
-    use crate::nts::Session;
     use crate::packet::{HEADER_LEN, Header, extensions, push_extension};
-    use crate::servers::Server;
 
     const CA: &[u8] = include_bytes!("../testdata/ca.der");
-    const CERT: &[u8] = include_bytes!("../testdata/localhost.der");
-    const KEY: &[u8] = include_bytes!("../testdata/localhost.key.der");
+    const CERT: &[u8] = include_bytes!("../testdata/localhost.pem");
+    const KEY: &[u8] = include_bytes!("../testdata/localhost.key.pem");
 
     type Keys = (Vec<u8>, Vec<u8>);
 
@@ -232,8 +233,8 @@ mod nts {
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(
-                vec![CertificateDer::from(CERT)],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(KEY.to_vec())),
+                vec![CertificateDer::from_pem_slice(CERT).unwrap()],
+                PrivateKeyDer::from_pem_slice(KEY).unwrap(),
             )
             .unwrap();
         tls.alpn_protocols = vec![b"ntske/1".to_vec()];

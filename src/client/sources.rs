@@ -9,10 +9,10 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::client::Client;
+use crate::client::sample::{Sample, filter};
+use crate::client::select::{Measurement, combine_reporting};
+use crate::client::servers::{Server, ServerKind, lookup};
 use crate::error::Error;
-use crate::sample::{Sample, filter};
-use crate::select::{Measurement, combine_reporting};
-use crate::servers::{Server, ServerKind, lookup};
 use crate::time::{Offset, unix_nanos};
 
 /// The slewing rate limit of Linux's `adjtime`: how fast the wall clock may drift from a
@@ -424,8 +424,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{SourceState, Sources, SourcesConfig};
+    use crate::client::servers::Server;
     use crate::client::{Client, Config};
-    use crate::servers::Server;
     use crate::test_fixtures::{serve_ntp, serve_ntp_with};
     use crate::time::Offset;
 
@@ -613,8 +613,10 @@ mod tests {
             .collect();
         assert_eq!(offsets(&sources), shifted);
 
-        // A reported adjustment is no unexplained step: the history survives.
-        sources.measure().await.unwrap();
-        assert!(offsets(&sources).iter().all(|history| history.len() == 3));
+        // Simulate the reported step without changing the host clock.
+        let (wall, at) = sources.clock.unwrap();
+        sources.clock = Some((Offset::from_nanos(-by).apply(wall).unwrap(), at));
+        sources.check_clock();
+        assert_eq!(offsets(&sources), shifted);
     }
 }

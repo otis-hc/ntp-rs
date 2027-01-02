@@ -1,4 +1,4 @@
-//! Network Time Security for `NTPv4` (RFC 8915).
+//! The client side of Network Time Security for `NTPv4` (RFC 8915).
 //!
 //! Key establishment runs once per server; its cookies then secure NTP exchanges
 //! without further TLS. Each cookie is sent once, and each response brings new ones,
@@ -12,23 +12,20 @@ use std::time::{Duration, SystemTime};
 
 use tokio::time::{Instant, timeout};
 
+use crate::client::servers::Server;
 use crate::crypto::{Aead, Key, TAG_LEN};
 use crate::error::Error;
+use crate::nts::{
+    AUTHENTICATOR, COOKIE, COOKIE_PLACEHOLDER, MAX_COOKIES, UID_LEN, UNIQUE_IDENTIFIER,
+    authenticator_len, open_authenticator, push_authenticator,
+};
 use crate::packet::{HEADER_LEN, Header, extensions, push_extension};
 use crate::random;
-use crate::servers::Server;
 
 mod ke;
 
-const UNIQUE_IDENTIFIER: u16 = 0x0104;
-const COOKIE: u16 = 0x0204;
-const COOKIE_PLACEHOLDER: u16 = 0x0304;
-const AUTHENTICATOR: u16 = 0x0404;
-/// RFC 8915 §5.7: placeholders bring the client's cookies back to eight.
-const MAX_COOKIES: usize = 8;
 /// RFC 8915 §5.7: reserve the IPv6 and UDP headers within the minimum MTU.
 const MAX_REQUEST: usize = 1280 - 40 - 8;
-const UID_LEN: usize = 32;
 /// The longest cookie that still fits a request of [`MAX_REQUEST`] octets beside the
 /// header, the unique identifier and an authenticator with a 16-octet nonce; each field
 /// has a 4-octet header, the authenticator 4 more of lengths.
@@ -106,7 +103,7 @@ impl Session {
         cookies: Vec<Vec<u8>>,
     ) -> Self {
         let mut session = Self {
-            addr: crate::servers::canonical(addr),
+            addr: crate::client::servers::canonical(addr),
             aead,
             c2s,
             s2c,
@@ -124,8 +121,6 @@ impl Session {
             return Ok(None);
         };
         let uid: [u8; UID_LEN] = random()?;
-        let mut nonce = vec![0; self.aead.nonce_len()];
-        getrandom::fill(&mut nonce).map_err(|_e| Error::RandomUnavailable)?;
 
         let mut packet = Vec::with_capacity(MAX_REQUEST);
         packet.extend(header.encode());
@@ -133,12 +128,8 @@ impl Session {
         push_extension(&mut packet, UNIQUE_IDENTIFIER, &uid).ok_or_else(fail)?;
         push_extension(&mut packet, COOKIE, &cookie).ok_or_else(fail)?;
         let cookie_field = packet.len().saturating_sub(HEADER_LEN + UID_LEN + 4);
-        // Lengths, nonce, tag, field header.
-        let authenticator = self
-            .aead
-            .nonce_len()
-            .next_multiple_of(4)
-            .saturating_add(TAG_LEN + 8);
+        // With its field header.
+        let authenticator = authenticator_len(self.aead.nonce_len(), TAG_LEN).saturating_add(4);
         let room = MAX_REQUEST.saturating_sub(packet.len().saturating_add(authenticator));
         let placeholders = MAX_COOKIES
             .saturating_sub(1)
@@ -149,18 +140,7 @@ impl Session {
             push_extension(&mut packet, COOKIE_PLACEHOLDER, &cookie).ok_or_else(fail)?;
         }
 
-        let tag = self.c2s.seal(&nonce, &packet, &[]).ok_or_else(fail)?;
-        let mut body = Vec::with_capacity(authenticator);
-        body.extend(
-            u16::try_from(nonce.len())
-                .map_err(|_e| fail())?
-                .to_be_bytes(),
-        );
-        body.extend(u16::try_from(tag.len()).map_err(|_e| fail())?.to_be_bytes());
-        body.extend(&nonce);
-        body.resize(body.len().next_multiple_of(4), 0);
-        body.extend(&tag);
-        push_extension(&mut packet, AUTHENTICATOR, &body).ok_or_else(fail)?;
+        push_authenticator(&mut packet, &self.c2s, &[])?;
         Ok(Some((packet, uid)))
     }
 
@@ -186,7 +166,7 @@ impl Session {
             };
         };
 
-        let Some(plaintext) = self.open(packet, authenticator.start, authenticator.value) else {
+        let Some(plaintext) = open_authenticator(packet, authenticator, &self.s2c) else {
             return Verdict::Invalid;
         };
         let Some(inner) = extensions(&plaintext) else {
@@ -201,20 +181,6 @@ impl Session {
         );
         self.answered = true;
         Verdict::Valid(header)
-    }
-
-    /// Decrypts the authenticator at `start` (relative to the end of the header), whose
-    /// associated data is everything before it.
-    fn open(&self, packet: &[u8], start: usize, value: &[u8]) -> Option<Vec<u8>> {
-        let aad = packet.get(..HEADER_LEN.checked_add(start)?)?;
-        let (&[n0, n1, c0, c1], body) = value.split_first_chunk::<4>()?;
-        let nonce_len = usize::from(u16::from_be_bytes([n0, n1]));
-        let ciphertext_len = usize::from(u16::from_be_bytes([c0, c1]));
-        let nonce = body.get(..nonce_len)?;
-        let ciphertext_start = nonce_len.next_multiple_of(4);
-        let ciphertext =
-            body.get(ciphertext_start..ciphertext_start.checked_add(ciphertext_len)?)?;
-        self.s2c.open(nonce, aad, ciphertext)
     }
 
     /// Drops every cookie, so the session is replaced at the next query.
@@ -317,9 +283,9 @@ mod tests {
     use std::net::SocketAddr;
 
     use super::{MAX_COOKIES, NtsConfig, Sessions, Verdict};
+    use crate::client::servers::Server;
     use crate::error::Error;
     use crate::packet::Header;
-    use crate::servers::Server;
     use crate::test_fixtures::{FakeNts, session_pair};
 
     #[test]

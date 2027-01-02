@@ -6,7 +6,7 @@ rust-version = "1.95"
 readme = "README.md"
 authors = ["Hacer-Bark <hacer.bark@proton.me>"]
 license = "0BSD"
-description = "A fast, precise NTP and NTS (Network Time Security) client built on tokio"
+description = "A fast, precise NTP and NTS (Network Time Security) client and server built on tokio"
 repository = "https://tee-git.com/hacer-bark/ntp-rs"
 documentation = "https://docs.rs/ntp-rs"
 keywords = ["ntp", "nts", "time", "clock", "tokio"]
@@ -18,7 +18,7 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-getrandom = "0.4"
+getrandom = { version = "0.4", optional = true }
 tokio = { version = "1", features = ["net", "rt", "time", "sync"] }
 # NTS.
 rustls = { version = "0.23.49", default-features = false, features = ["std"], optional = true }
@@ -33,15 +33,25 @@ aws-lc-rs = { version = "1", optional = true }
 
 # Kernel receive timestamps.
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "0.32", default-features = false, features = ["socket", "uio", "time"] }
+nix = { version = "0.32", default-features = false, features = ["net", "socket", "uio", "time"] }
 
 [dev-dependencies]
 rand = "0.10"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "time", "io-util"] }
 
+[[example]]
+name = "measure"
+required-features = ["client"]
+
+[[example]]
+name = "server"
+required-features = ["client", "server", "nts"]
+
 [features]
-default = ["glomar"]
-nts = ["dep:rustls", "dep:tokio-rustls", "dep:webpki-roots", "dep:zeroize", "tokio/io-util"]
+default = ["client", "glomar"]
+client = ["dep:getrandom"]
+server = []
+nts = ["dep:getrandom", "dep:rustls", "dep:tokio-rustls", "dep:webpki-roots", "dep:zeroize", "tokio/io-util"]
 glomar = ["nts", "dep:glomar", "dep:glomar-rustls"]
 aws-lc-rs = ["nts", "dep:aws-lc-rs", "rustls/aws_lc_rs"]
 

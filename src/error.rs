@@ -37,6 +37,11 @@ pub enum Error {
     NtsUnavailable,
     /// The NTS-KE TLS connection failed: connection, handshake or certificate.
     Tls(String),
+    /// A server could not listen on its address, such as for lack of the permission to use
+    /// a port below 1024.
+    Listen(String),
+    /// A certificate chain or private key cannot be used for NTS-KE.
+    Certificate(String),
     /// The NTS-KE server answered with an Error record (RFC 8915 §4.1.3).
     KeServerError(u16),
     /// The NTS-KE server answered with a Warning record (RFC 8915 §4.1.4).
@@ -70,6 +75,8 @@ impl fmt::Display for Error {
             Self::RandomUnavailable => f.write_str("OS random source unavailable"),
             Self::NtsUnavailable => f.write_str("built without NTS support"),
             Self::Tls(reason) => write!(f, "NTS-KE TLS failure: {reason}"),
+            Self::Listen(reason) => write!(f, "cannot listen: {reason}"),
+            Self::Certificate(reason) => write!(f, "unusable NTS-KE certificate: {reason}"),
             Self::KeServerError(code) => write!(f, "NTS-KE server error {code}"),
             Self::KeServerWarning(code) => write!(f, "NTS-KE server warning {code}"),
             Self::KeProtocol => f.write_str("invalid NTS-KE response"),

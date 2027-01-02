@@ -5,6 +5,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, SystemTime};
 
+#[cfg(target_os = "linux")]
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
 use tokio::time::{Instant, timeout_at};
@@ -14,7 +15,7 @@ use crate::packet::{Header, MODE_SERVER, VERSION};
 use crate::time::{timestamp, unix_nanos};
 
 #[cfg(target_os = "linux")]
-use super::kernel;
+use crate::kernel;
 
 const MAX_PACKET: usize = 2048;
 
@@ -63,17 +64,10 @@ pub(super) async fn exchange(
     socket.send(request).await.map_err(|_e| Error::NoResponse)?;
     let deadline = sent.checked_add(wait).unwrap_or(sent);
     loop {
-        timeout_at(deadline, socket.readable())
+        let (len, arrival) = timeout_at(deadline, receive(&socket, &mut buf))
             .await
             .map_err(|_e| Error::NoResponse)?
             .map_err(|_e| Error::NoResponse)?;
-        let (len, arrival) = match socket.try_io(Interest::READABLE, || receive(&socket, &mut buf))
-        {
-            Ok(read) => read,
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
-            // An ICMP unreachable: nothing listens.
-            Err(_) => return Err(Error::NoResponse),
-        };
         let read = Instant::now();
         if read >= deadline {
             return Err(Error::NoResponse);
@@ -116,9 +110,11 @@ pub(super) async fn exchange(
 }
 
 /// Reads one datagram, with the kernel's arrival time where available.
-fn receive(socket: &UdpSocket, buf: &mut [u8]) -> std::io::Result<(usize, Option<i128>)> {
+async fn receive(socket: &UdpSocket, buf: &mut [u8]) -> std::io::Result<(usize, Option<i128>)> {
     #[cfg(target_os = "linux")]
-    return kernel::recv(socket, buf);
+    return socket
+        .async_io(Interest::READABLE, || kernel::recv(socket, buf))
+        .await;
     #[cfg(not(target_os = "linux"))]
-    socket.try_recv(buf).map(|len| (len, None))
+    socket.recv(buf).await.map(|len| (len, None))
 }

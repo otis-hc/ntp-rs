@@ -10,8 +10,18 @@ compatible.
 
 ## [Unreleased]
 
+### Added
+
+- The `server` feature adds `TimeServer` for NTP versions 1 through 4.
+  Set its `Reference` to the system clock or a client `Measurement`.
+- With an NTS backend, `KeServer` issues cookies for a `TimeServer` and
+  supports certificate renewal while serving. See the `server` example.
+- `Error::Listen` and `Error::Certificate`, which only servers return.
+
 ### Changed
 
+- **Breaking:** the client is behind the new `client` feature, which is on by
+  default. With `default-features = false`, add `client`.
 - **Breaking:** NTS key exchange refuses elliptic curves under 384 bits, which
   [NIST](https://csrc.nist.gov/projects/crypto-transitions/timelines) deprecates
   and disallows after 2027: P-256 and Ed25519 signatures in certificates, chains

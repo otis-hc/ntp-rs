@@ -9,6 +9,9 @@ mod backend;
 // `aws-lc-rs` takes precedence; `glomar` stays enabled but unused, as with `--all-features`.
 #[cfg(all(feature = "glomar", feature = "aws-lc-rs"))]
 use {glomar as _, glomar_rustls as _};
+// Only clients need public roots, which a feature cannot express.
+#[cfg(not(feature = "client"))]
+use webpki_roots as _;
 #[cfg(not(any(feature = "glomar", feature = "aws-lc-rs")))]
 compile_error!("the `nts` feature needs a crypto backend: `glomar` or `aws-lc-rs`");
 
@@ -16,6 +19,8 @@ use std::sync::LazyLock;
 
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{SignatureVerificationAlgorithm, alg_id};
+#[cfg(feature = "server")]
+use rustls::sign::SigningKey;
 use rustls::{NamedGroup, SignatureScheme};
 
 pub(crate) use backend::SUPPORTED;
@@ -52,6 +57,17 @@ pub(crate) fn tls_provider() -> CryptoProvider {
         mapping: &SIGNATURES.1,
     };
     provider
+}
+
+/// Whether `key` is P-384, P-521 or RSA, which the curves [`tls_provider`] refuses are not.
+#[cfg(feature = "server")]
+pub(crate) fn is_strong_key(key: &dyn SigningKey) -> bool {
+    let strong = [
+        SignatureScheme::ECDSA_NISTP384_SHA384,
+        SignatureScheme::ECDSA_NISTP521_SHA512,
+        SignatureScheme::RSA_PSS_SHA256,
+    ];
+    key.choose_scheme(&strong).is_some()
 }
 
 fn is_small_curve(alg: Algorithm) -> bool {
@@ -92,7 +108,7 @@ impl Aead {
         }
     }
 
-    /// The nonce a client sends. SIV takes any length; 16 bytes needs no padding
+    /// The nonce either side sends. SIV takes any length; 16 bytes needs no padding
     /// (RFC 8915 §5.6, `N_REQ`).
     pub(crate) const fn nonce_len(self) -> usize {
         match self {
@@ -123,9 +139,22 @@ impl Key {
         })
     }
 
+    #[cfg(feature = "server")]
+    pub(crate) const fn nonce_len(&self) -> usize {
+        self.aead.nonce_len()
+    }
+
+    pub(crate) fn random_nonce(&self) -> Result<Vec<u8>, Error> {
+        let mut nonce = vec![0; self.aead.nonce_len()];
+        getrandom::fill(&mut nonce).map_err(|_e| Error::RandomUnavailable)?;
+        Ok(nonce)
+    }
+
     /// The AEAD output for `plaintext`, laid out as the algorithm's standard defines.
     pub(crate) fn seal(&self, nonce: &[u8], aad: &[u8], plaintext: &[u8]) -> Option<Vec<u8>> {
-        let mut out = plaintext.to_vec();
+        // Growing for the tag could leave a copy of the plaintext, maybe keys, in freed memory.
+        let mut out = Vec::with_capacity(plaintext.len().checked_add(TAG_LEN)?);
+        out.extend(plaintext);
         self.key.seal(nonce, aad, &mut out)?;
         if self.aead.tag_first() {
             out.rotate_right(TAG_LEN);

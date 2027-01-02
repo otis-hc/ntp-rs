@@ -1,6 +1,7 @@
-//! NTS Key Establishment (RFC 8915 §4): a TLS 1.3 exchange that negotiates an AEAD
+//! The client side of NTS Key Establishment (RFC 8915 §4): a TLS 1.3 exchange that negotiates an AEAD
 //! algorithm and hands out keys and cookies.
 
+use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
@@ -9,38 +10,23 @@ use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncRead, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 use tokio::time::sleep;
 use tokio_rustls::TlsConnector;
-use zeroize::Zeroizing;
 
 use super::{MAX_COOKIE_LEN, NtsConfig, Session};
+use crate::client::servers::{NTP_PORT, Server, lookup};
 use crate::crypto::{self, Aead, Key};
 use crate::error::Error;
-use crate::servers::{NTP_PORT, Server, lookup};
+use crate::nts::{
+    AEAD_ALGORITHM, ALPN, COMPLIANT_128GCM_EXPORT, CRITICAL, END_OF_MESSAGE, ERROR, MAX_COOKIES,
+    NEW_COOKIE, NEXT_PROTOCOL, NTPV4, PORT, SERVER, WARNING, export_keys, push_record, read_record,
+};
 
-const ALPN: &[u8] = b"ntske/1";
-const EXPORTER_LABEL: &[u8] = b"EXPORTER-network-time-security";
 /// RFC 8915 §4: clients SHOULD accept responses of at least 65536 octets.
 const MAX_RESPONSE: usize = 65_536;
-const NTPV4: u16 = 0;
-const CRITICAL: u16 = 0x8000;
-
-const END_OF_MESSAGE: u16 = 0;
-const NEXT_PROTOCOL: u16 = 1;
-const ERROR: u16 = 2;
-const WARNING: u16 = 3;
-const AEAD_ALGORITHM: u16 = 4;
-const NEW_COOKIE: u16 = 5;
-const SERVER: u16 = 6;
-const PORT: u16 = 7;
-/// Asks for RFC 8915 keys with AES-128-GCM-SIV: chrony 4.4 and later derive them with
-/// SIV-CMAC's algorithm ID unless both sides send this record (IANA, chrony's
-/// `nts-compliant-128gcm` specification).
-const COMPLIANT_128GCM_EXPORT: u16 = 1024;
-
 /// RFC 8305 §5: the recommended delay between connection attempts.
 const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 
@@ -69,25 +55,10 @@ pub(super) async fn establish(server: &Server, config: &NtsConfig) -> Result<Ses
 
     let response = read_response(&mut stream).await?;
 
-    let connection = stream.get_ref().1;
-    let exporter_id = if response.aead == Aead::AesGcmSiv128 && !response.compliant_128gcm {
-        NONCOMPLIANT_128GCM_EXPORTER_ID
-    } else {
-        response.aead.id()
-    };
-    let key = |direction: u8| {
-        let [id_hi, id_lo] = exporter_id.to_be_bytes();
-        let context = [0, 0, id_hi, id_lo, direction];
-        let bytes = connection
-            .export_keying_material(
-                Zeroizing::new(vec![0; response.aead.key_len()]),
-                EXPORTER_LABEL,
-                Some(&context),
-            )
-            .map_err(|err| tls(&err))?;
-        Key::new(response.aead, &bytes)
-    };
-    let (c2s, s2c) = (key(0)?, key(1)?);
+    let [c2s, s2c] = export_keys(stream.get_ref().1, response.aead, response.compliant_128gcm)
+        .map_err(|err| tls(&err))?;
+    let c2s = Key::new(response.aead, &c2s)?;
+    let s2c = Key::new(response.aead, &s2c)?;
     // close_notify (RFC 8915 §4); the response is already complete.
     let _closed = stream.shutdown().await;
 
@@ -214,10 +185,6 @@ impl ServerCertVerifier for VerifyAt {
     }
 }
 
-/// The exporter context's algorithm ID for AES-128-GCM-SIV keys when the server did not
-/// confirm [`COMPLIANT_128GCM_EXPORT`]: `AEAD_AES_SIV_CMAC_256`'s.
-const NONCOMPLIANT_128GCM_EXPORTER_ID: u16 = 15;
-
 /// `NTPv4`, the supported AEAD algorithms in order of preference, end of message.
 pub(super) fn request() -> Vec<u8> {
     let mut out = Vec::new();
@@ -232,12 +199,6 @@ pub(super) fn request() -> Vec<u8> {
     }
     push_record(&mut out, CRITICAL | END_OF_MESSAGE, &[]);
     out
-}
-
-pub(super) fn push_record(out: &mut Vec<u8>, kind: u16, body: &[u8]) {
-    out.extend(kind.to_be_bytes());
-    out.extend(u16::try_from(body.len()).unwrap_or(u16::MAX).to_be_bytes());
-    out.extend(body);
 }
 
 /// A validated NTS-KE response.
@@ -262,16 +223,12 @@ async fn read_response(stream: impl AsyncRead + Unpin) -> Result<Response, Error
     let mut port = None;
     let mut compliant_128gcm = false;
     loop {
-        let read_error = |err: std::io::Error| match err.kind() {
-            std::io::ErrorKind::UnexpectedEof => Error::KeProtocol,
-            _ => Error::Tls(err.to_string()),
-        };
-        remaining = remaining.checked_sub(4).ok_or(Error::KeProtocol)?;
-        let kind = reader.read_u16().await.map_err(read_error)?;
-        let len = usize::from(reader.read_u16().await.map_err(read_error)?);
-        remaining = remaining.checked_sub(len).ok_or(Error::KeProtocol)?;
-        buffer.resize(len, 0);
-        reader.read_exact(&mut buffer).await.map_err(read_error)?;
+        let kind = read_record(&mut reader, &mut buffer, &mut remaining)
+            .await
+            .map_err(|err| match err.kind() {
+                ErrorKind::UnexpectedEof | ErrorKind::FileTooLarge => Error::KeProtocol,
+                _ => Error::Tls(err.to_string()),
+            })?;
         let body = buffer.as_slice();
         if matches!(kind, END_OF_MESSAGE | NEXT_PROTOCOL | ERROR | WARNING) {
             return Err(Error::KeProtocol);
@@ -290,7 +247,7 @@ async fn read_response(stream: impl AsyncRead + Unpin) -> Result<Response, Error
                 aead = Some(Aead::from_id(u16_value(body)?).ok_or(Error::KeProtocol)?);
             }
             NEW_COOKIE if !body.is_empty() && body.len() <= MAX_COOKIE_LEN => {
-                if cookies.len() < super::MAX_COOKIES {
+                if cookies.len() < MAX_COOKIES {
                     cookies.push(body.to_vec());
                 }
             }

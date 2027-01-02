@@ -6,8 +6,22 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// Seconds from the NTP prime epoch (1900-01-01) to the Unix epoch.
 const UNIX_TO_NTP_SECS: i128 = 2_208_988_800;
 const NANOS_PER_SEC: i128 = 1_000_000_000;
+/// RFC 5905 §7.2 `PHI`: the assumed worst-case frequency error, 15 ppm.
+const PHI_PER_MILLION: u32 = 15;
 /// One second in the 64-bit timestamp format.
 const NTP_SEC: i128 = 1 << 32;
+
+/// A leap second announced for the end of the current UTC day (RFC 5905 §7.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Leap {
+    /// No leap second.
+    #[default]
+    None,
+    /// The last minute of the day has 61 seconds.
+    Insert,
+    /// The last minute of the day has 59 seconds.
+    Delete,
+}
 
 /// A signed clock offset: how far ahead of the local clock the measured time is.
 ///
@@ -99,11 +113,13 @@ pub(crate) fn timestamp(unix_nanos: i128) -> u64 {
 
 /// `a - b` in 2^-32 s units, correct across era boundaries while the true difference is
 /// under 68 years (RFC 5905 §6).
+#[cfg(feature = "client")]
 pub(crate) fn diff(a: u64, b: u64) -> i128 {
     i128::from(a.wrapping_sub(b).cast_signed())
 }
 
 /// 2^-32 s units to nanoseconds, rounded to nearest.
+#[cfg(feature = "client")]
 pub(crate) const fn to_nanos(units: i128) -> i128 {
     units
         .saturating_mul(NANOS_PER_SEC)
@@ -113,6 +129,7 @@ pub(crate) const fn to_nanos(units: i128) -> i128 {
 
 /// A 32-bit NTP short value (16.16 seconds) as a duration, rounded up: these are error
 /// bounds, so they never shrink.
+#[cfg(feature = "client")]
 pub(crate) fn short(value: u32) -> Duration {
     let nanos = u64::from(value)
         .saturating_mul(1_000_000_000)
@@ -120,7 +137,27 @@ pub(crate) fn short(value: u32) -> Duration {
     Duration::from_nanos(nanos)
 }
 
+/// The frequency tolerance's contribution over `elapsed`.
+pub(crate) fn phi(elapsed: Duration) -> Duration {
+    elapsed
+        .saturating_mul(PHI_PER_MILLION)
+        .checked_div(1_000_000)
+        .unwrap_or_default()
+}
+
+/// A duration as a 32-bit NTP short value (16.16 seconds), rounded up like [`short`] and
+/// at most the longest one, 18 hours.
+#[cfg(feature = "server")]
+pub(crate) fn short_from(duration: Duration) -> u32 {
+    let units = duration
+        .as_nanos()
+        .saturating_mul(1 << 16)
+        .div_ceil(1_000_000_000);
+    u32::try_from(units).unwrap_or(u32::MAX)
+}
+
 /// `2^log2` seconds, for the precision field; clamped to `[2^-32 s, 2^6 s]`.
+#[cfg(feature = "client")]
 pub(crate) fn log2_seconds(log2: i8) -> Duration {
     if let Ok(exponent) = u32::try_from(log2) {
         return Duration::from_secs(1u64.wrapping_shl(exponent.min(6)));
@@ -129,7 +166,7 @@ pub(crate) fn log2_seconds(log2: i8) -> Duration {
     Duration::from_nanos(1_000_000_000u64.div_ceil(1u64.wrapping_shl(exponent)))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "client"))]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::arithmetic_side_effects)]
 
